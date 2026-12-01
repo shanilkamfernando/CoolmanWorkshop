@@ -1062,17 +1062,21 @@ const CustomerPurchasingDashboard = () => {
 
   const fetchEntries = async () => {
     try {
-      const r = await axios.get(`${API_BASE}/boq`, {
+      const r = await axios.get(BASE, {
         headers: hdr(),
-        params: { customer_id: customerId, project_id: selectedProjectId },
+        params: { project_id: selectedProjectId },
       });
-    } catch {}
+      setEntries(r.data.entries || []);
+    } catch (error) {
+      console.error("Failed to load entries:", error);
+    }
   };
 
   const fetchBOQItems = async () => {
     try {
-      const r = await axios.get(`${API_BASE}/boq?customer_id=${customerId}`, {
+      const r = await axios.get(`${API_BASE}/boq`, {
         headers: hdr(),
+        params: { customer_id: customerId, project_id: selectedProjectId },
       });
       const items: BOQItem[] = r.data.items || [];
       setBOQItems(items);
