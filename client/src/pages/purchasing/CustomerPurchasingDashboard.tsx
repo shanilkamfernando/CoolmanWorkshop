@@ -62,6 +62,185 @@ interface Entry {
   site_saved_by: string | null;
 }
 
+interface SummaryRow {
+  key: string;
+  spec: string;
+  partNo: string;
+  boqQty: number | null;
+  actualQty: number;
+  price: number;
+  entries: number;
+  pending: number;
+  descs: Set<string>;
+}
+
+interface SummaryGroup {
+  key: string;
+  name: string;
+  rows: SummaryRow[];
+}
+
+const SUMMARY_SHORTAGE_MARK = "Shortage from BOQ stock";
+
+const normSummary = (s: string | null | undefined) =>
+  (s ?? "").trim().toLowerCase();
+
+const numSummary = (v: any) => {
+  const n = parseFloat(String(v ?? ""));
+  return isNaN(n) ? 0 : n;
+};
+
+const fmtSummaryQty = (n: number) => String(Number(n.toFixed(2)));
+
+const fmtSummaryMoney = (n: number) =>
+  n.toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+
+const summaryEntryQty = (e: Entry) =>
+  e.approved && String(e.approved_quantity ?? "").trim() !== ""
+    ? numSummary(e.approved_quantity)
+    : numSummary(e.required_quantity);
+
+const summaryHasInvoice = (e: Entry) =>
+  e.invoice_amount !== null &&
+  e.invoice_amount !== undefined &&
+  String(e.invoice_amount).trim() !== "";
+
+const cleanSummaryDesc = (d: string | null | undefined) =>
+  (d || "").replace(/\s*—?\s*Shortage from BOQ stock\s*$/i, "").trim();
+
+const newSummaryRow = (
+  key: string,
+  spec: string,
+  partNo: string,
+  boqQty: number | null,
+): SummaryRow => ({
+  key,
+  spec,
+  partNo,
+  boqQty,
+  actualQty: 0,
+  price: 0,
+  entries: 0,
+  pending: 0,
+  descs: new Set<string>(),
+});
+
+const applySummaryEntry = (row: SummaryRow, e: Entry) => {
+  row.actualQty += summaryEntryQty(e);
+  row.entries += 1;
+  if (summaryHasInvoice(e)) row.price += numSummary(e.invoice_amount);
+  else row.pending += 1;
+  const d = cleanSummaryDesc(e.description);
+  if (d) row.descs.add(d);
+  if (!row.partNo && e.part_number) row.partNo = e.part_number;
+};
+
+const buildItemSummary = (items: BOQItem[], entriesList: Entry[]) => {
+  const boqGroups = new Map<string, SummaryGroup>();
+  const rowByItemId = new Map<number, SummaryRow>();
+
+  [...items]
+    .sort(
+      (a, b) =>
+        a.item_name.localeCompare(b.item_name) ||
+        (a.specification || "").localeCompare(b.specification || ""),
+    )
+    .forEach((item) => {
+      const k = normSummary(item.item_name);
+      let g = boqGroups.get(k);
+      if (!g) {
+        g = { key: k, name: item.item_name.trim(), rows: [] };
+        boqGroups.set(k, g);
+      }
+      const boq =
+        numSummary(item.boq_quantity) > 0
+          ? numSummary(item.boq_quantity)
+          : numSummary(item.available_quantity);
+      const row = newSummaryRow(
+        `b${item.id}`,
+        item.specification || "",
+        item.part_number || "",
+        boq,
+      );
+      g.rows.push(row);
+      rowByItemId.set(item.id, row);
+    });
+
+  const otherGroups = new Map<string, SummaryGroup>();
+
+  entriesList.forEach((e) => {
+    let row: SummaryRow | undefined;
+
+    if (e.boq_item_id != null) row = rowByItemId.get(e.boq_item_id);
+
+    if (
+      !row &&
+      e.entry_type === "non_boq" &&
+      (e.description || "").includes(SUMMARY_SHORTAGE_MARK)
+    ) {
+      const g = boqGroups.get(normSummary(e.product));
+      if (g) {
+        row =
+          g.rows.find(
+            (r) => normSummary(r.spec) === normSummary(e.specification),
+          ) ?? g.rows[0];
+      }
+    }
+
+    if (!row) {
+      const k = normSummary(e.product);
+      let g = otherGroups.get(k);
+      if (!g) {
+        g = { key: k, name: e.product.trim(), rows: [] };
+        otherGroups.set(k, g);
+      }
+      const rk = `o${normSummary(e.specification)}`;
+      let r = g.rows.find((x) => x.key === rk);
+      if (!r) {
+        r = newSummaryRow(rk, e.specification || "", e.part_number || "", null);
+        g.rows.push(r);
+      }
+      row = r;
+    }
+
+    applySummaryEntry(row, e);
+  });
+
+  const sortByName = (a: SummaryGroup, b: SummaryGroup) =>
+    a.name.localeCompare(b.name);
+
+  return {
+    boq: Array.from(boqGroups.values()).sort(sortByName),
+    other: Array.from(otherGroups.values()).sort(sortByName),
+  };
+};
+
+const summaryGroupTotals = (g: SummaryGroup) => ({
+  boqQty: g.rows.every((r) => r.boqQty !== null)
+    ? g.rows.reduce((s, r) => s + (r.boqQty || 0), 0)
+    : null,
+  actualQty: g.rows.reduce((s, r) => s + r.actualQty, 0),
+  price: g.rows.reduce((s, r) => s + r.price, 0),
+  entries: g.rows.reduce((s, r) => s + r.entries, 0),
+  pending: g.rows.reduce((s, r) => s + r.pending, 0),
+});
+
+const summarySectionTotals = (groups: SummaryGroup[]) =>
+  groups.reduce(
+    (acc, g) => {
+      const t = summaryGroupTotals(g);
+      return {
+        price: acc.price + t.price,
+        pending: acc.pending + t.pending,
+        over: acc.over + (t.boqQty !== null && t.actualQty > t.boqQty ? 1 : 0),
+      };
+    },
+    { price: 0, pending: 0, over: 0 },
+  );
+
 // Delivered entries (final stage) sink to the bottom of the sheet.
 // Set to false if you want them to stay in their normal position.
 const SINK_DELIVERED_TO_BOTTOM = true;
@@ -1048,6 +1227,9 @@ const CustomerPurchasingDashboard = () => {
   const [boqItems, setBOQItems] = useState<BOQItem[]>([]);
   const [saving, setSaving] = useState(false);
   const [expandedEntryId, setExpandedEntryId] = useState<number | null>(null);
+  const [openSummaryRows, setOpenSummaryRows] = useState<Set<string>>(
+    new Set(),
+  );
 
   // ── Unified entry form (BOQ and non-BOQ share one form) ──
   const [showEntryForm, setShowEntryForm] = useState(false);
@@ -2448,6 +2630,17 @@ const CustomerPurchasingDashboard = () => {
                 </tbody>
               </table>
             </div>
+          </div>
+        )}
+
+        {/* ══ ITEM SUMMARY TAB ══ */}
+        {activeTab === "Item" && (
+          <div>
+            <h3
+              style={{ margin: "0 0 12px", fontSize: "1rem", fontWeight: 700 }}
+            >
+              Item Summary
+            </h3>
           </div>
         )}
       </div>
