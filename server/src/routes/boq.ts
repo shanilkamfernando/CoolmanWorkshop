@@ -13,6 +13,25 @@ interface AuthRequest extends Request {
 }
 
 const getPool = (req: Request): Pool => req.app.locals.pool;
+
+// Reads the project from the X-Purchasing-Project-Id header (writes) or the
+// project_id query string (reads) and confirms it belongs to the customer.
+const getProjectId = async (
+  pool: Pool,
+  req: Request,
+  customerId: string | number,
+): Promise<number | null> => {
+  const id = Number(
+    req.header("X-Purchasing-Project-Id") ?? req.query.project_id,
+  );
+  if (!Number.isSafeInteger(id) || id <= 0) return null;
+  const r = await pool.query(
+    "SELECT 1 FROM purchasing_customer_projects WHERE id = $1 AND customer_id = $2",
+    [id, customerId],
+  );
+  return r.rows.length ? id : null;
+};
+
 // Attribute BOQ and entry changes to the project currently open in Purchasing.
 // Recording runs after a successful response and never changes the existing write.
 router.use(async (req: AuthRequest, res: Response, next) => {
@@ -70,7 +89,6 @@ router.use(async (req: AuthRequest, res: Response, next) => {
 
     // Save the activity before returning success, so list badges are current
     // even when the user navigates back immediately after the request.
-
     const sendJson = res.json.bind(res);
     res.json = ((body: any) => {
       if (
@@ -79,18 +97,15 @@ router.use(async (req: AuthRequest, res: Response, next) => {
         body?.success === true
       ) {
         void pool
-
           .query(
             `INSERT INTO purchasing_project_activity
            (customer_id, project_id, actor_user_id, activity_type)
            VALUES ($1, $2, $3, $4)`,
             [customerId, projectId, req.user?.id, `${req.method} ${req.path}`],
           )
-
           .catch((error) =>
             console.error("Purchasing activity record failed:", error),
           )
-
           .finally(() => sendJson(body));
         return res;
       }
@@ -103,6 +118,10 @@ router.use(async (req: AuthRequest, res: Response, next) => {
 
   next();
 });
+
+// ============================================================
+// GET BOQ items (per customer + project)
+// ============================================================
 router.get(
   "/boq",
   authenticateToken,
@@ -110,66 +129,35 @@ router.get(
     const pool = getPool(req);
     const { customer_id } = req.query;
     try {
-      let result;
-      if (customer_id) {
-        result = await pool.query(
-          `SELECT b.*,
-            b.available_quantity - COALESCE(
-  SUM(
-    CASE
-      WHEN cpe.approved = TRUE
-        THEN COALESCE(
-          NULLIF(cpe.approved_quantity::text, '')::numeric,
-          NULLIF(cpe.required_quantity::text, '')::numeric,
-          0
-        )
-      ELSE COALESCE(
-        NULLIF(cpe.required_quantity::text, '')::numeric,
-        0
-      )
-    END
-  ) FILTER (WHERE cpe.entry_type = 'boq'),
-  0
-) AS remaining_quantity
-           FROM boq_items b
-          LEFT JOIN customer_purchasing_entries cpe
-  ON cpe.boq_item_id = b.id
-  AND cpe.customer_id = b.customer_id
-           WHERE b.customer_id = $1
-           GROUP BY b.id
-           ORDER BY b.item_name ASC, b.specification ASC`,
-          [customer_id],
-        );
-      } else {
-        result = await pool.query(
-          `SELECT b.*,
-       b.available_quantity - COALESCE(
-  SUM(
-    CASE
-      WHEN cpe.approved = TRUE
-        THEN COALESCE(
-          NULLIF(cpe.approved_quantity::text, '')::numeric,
-          NULLIF(cpe.required_quantity::text, '')::numeric,
-          0
-        )
-      ELSE COALESCE(
-        NULLIF(cpe.required_quantity::text, '')::numeric,
-        0
-      )
-    END
-  ) FILTER (WHERE cpe.entry_type = 'boq'),
-  0
-) AS remaining_quantity
-FROM boq_items b
-LEFT JOIN customer_purchasing_entries cpe
-  ON cpe.boq_item_id = b.id
-  AND cpe.customer_id = b.customer_id
-WHERE b.customer_id = 66
-GROUP BY b.id
-ORDER BY b.item_name ASC, b.specification ASC;`,
-        );
+      const projectId = customer_id
+        ? await getProjectId(pool, req, String(customer_id))
+        : null;
+      if (!projectId) {
+        res.status(400).json({
+          success: false,
+          error: "customer_id and a valid project_id are required",
+        });
+        return;
       }
-
+      const result = await pool.query(
+        `SELECT b.*,
+       b.available_quantity - COALESCE(
+         SUM(
+           CASE
+             WHEN cpe.approved = TRUE THEN COALESCE(
+               NULLIF(cpe.approved_quantity::text, '')::numeric,
+               NULLIF(cpe.required_quantity::text, '')::numeric, 0)
+             ELSE COALESCE(NULLIF(cpe.required_quantity::text, '')::numeric, 0)
+           END
+         ) FILTER (WHERE cpe.entry_type = 'boq'),
+       0) AS remaining_quantity
+     FROM boq_items b
+     LEFT JOIN customer_purchasing_entries cpe ON cpe.boq_item_id = b.id
+     WHERE b.customer_id = $1 AND b.project_id = $2
+     GROUP BY b.id
+     ORDER BY b.item_name ASC, b.specification ASC`,
+        [customer_id, projectId],
+      );
       res.json({ success: true, items: result.rows });
     } catch (error) {
       res
@@ -179,6 +167,9 @@ ORDER BY b.item_name ASC, b.specification ASC;`,
   },
 );
 
+// ============================================================
+// POST create BOQ item
+// ============================================================
 router.post(
   "/boq",
   authenticateToken,
@@ -197,13 +188,11 @@ router.post(
       specification,
       part_number,
       boq_quantity,
-
       available_quantity,
     } = req.body;
 
     if (!item_name?.trim()) {
       res.status(400).json({ success: false, error: "Item name is required" });
-
       return;
     }
 
@@ -212,47 +201,38 @@ router.post(
       return;
     }
 
-    const lockCheck = await pool.query(
-      `SELECT EXISTS (
-     SELECT 1
-     FROM boq_items
-     WHERE customer_id = $1
-
-
-
-       AND boq_locked = TRUE
-
-
-
-   ) AS locked`,
-
-      [customer_id],
-    );
-
-    if (lockCheck.rows[0].locked) {
-      res.status(409).json({
-        success: false,
-
-        error: "BOQ Master is already completed and locked",
-      });
-
-      return;
-    }
-
     try {
+      const projectId = await getProjectId(pool, req, customer_id);
+      if (!projectId) {
+        res
+          .status(400)
+          .json({ success: false, error: "A valid project is required" });
+        return;
+      }
+
+      const lockCheck = await pool.query(
+        `SELECT EXISTS (
+           SELECT 1 FROM boq_items
+           WHERE customer_id = $1 AND project_id = $2 AND boq_locked = TRUE
+         ) AS locked`,
+        [customer_id, projectId],
+      );
+
+      if (lockCheck.rows[0].locked) {
+        res.status(409).json({
+          success: false,
+          error: "BOQ Master is already completed and locked",
+        });
+        return;
+      }
+
       const result = await pool.query(
         `INSERT INTO boq_items
-
-
-
-          (customer_id, item_name, specification, part_number, boq_quantity, available_quantity, created_by)
-
-
-
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
-
+          (customer_id, project_id, item_name, specification, part_number, boq_quantity, available_quantity, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
         [
           customer_id,
+          projectId,
           item_name.trim(),
           specification || null,
           part_number || null,
@@ -265,29 +245,25 @@ router.post(
       res.status(201).json({ success: true, item: result.rows[0] });
     } catch (error) {
       res
-
         .status(500)
-
         .json({ success: false, error: "Failed to create BOQ item" });
     }
   },
 );
 
+// ============================================================
+// PUT update BOQ item (admin only)
+// ============================================================
 router.put(
   "/boq/:id",
-
   authenticateToken,
-
   async (req: AuthRequest, res: Response): Promise<void> => {
     const pool = getPool(req);
 
     if (req.user?.role !== "admin") {
       res
-
         .status(403)
-
         .json({ success: false, error: "Only admins can edit BOQ items" });
-
       return;
     }
 
@@ -319,40 +295,23 @@ router.put(
     if (lockCheck.rows[0].boq_locked) {
       res.status(409).json({
         success: false,
-
         error: "BOQ Master is completed and locked",
       });
-
       return;
     }
 
     try {
       const result = await pool.query(
         `UPDATE boq_items SET
-
-
-
           item_name = $1, specification = $2, part_number = $3,
-
-
-
           boq_quantity = $4, available_quantity = $5, updated_at = NOW()
-
-
-
          WHERE id = $6 RETURNING *`,
-
         [
           item_name,
-
           specification || null,
-
           part_number || null,
-
           boq_quantity || 0,
-
           available_quantity || 0,
-
           id,
         ],
       );
@@ -360,25 +319,21 @@ router.put(
       res.json({ success: true, item: result.rows[0] });
     } catch (error) {
       res
-
         .status(500)
-
         .json({ success: false, error: "Failed to update BOQ item" });
     }
   },
 );
 
+// ============================================================
 // DELETE BOQ item (admin only). Keep purchasing history intact.
-
+// ============================================================
 router.delete(
   "/boq/:itemId",
-
   authenticateToken,
-
   async (req: AuthRequest, res: Response): Promise<void> => {
     if (req.user?.role !== "admin") {
       res.status(403).json({ success: false, error: "Admin only" });
-
       return;
     }
 
@@ -387,30 +342,25 @@ router.delete(
     try {
       const linked = await pool.query(
         "SELECT 1 FROM customer_purchasing_entries WHERE boq_item_id = $1 LIMIT 1",
-
         [req.params.itemId],
       );
 
       if (linked.rows.length) {
         res.status(409).json({
           success: false,
-
           error:
             "This BOQ product is used by a purchasing entry and cannot be deleted",
         });
-
         return;
       }
 
       const result = await pool.query(
         "DELETE FROM boq_items WHERE id = $1 RETURNING id",
-
         [req.params.itemId],
       );
 
       if (!result.rowCount) {
         res.status(404).json({ success: false, error: "BOQ item not found" });
-
         return;
       }
 
@@ -418,7 +368,6 @@ router.delete(
     } catch (error: any) {
       res.status(error?.code === "23503" ? 409 : 500).json({
         success: false,
-
         error:
           error?.code === "23503"
             ? "This BOQ product is in use and cannot be deleted"
@@ -428,51 +377,35 @@ router.delete(
   },
 );
 
+// ============================================================
+// GET entries (per customer + project)
+// ============================================================
 router.get(
   "/boq/customer/:customerId/entries",
-
   authenticateToken,
-
   async (req: AuthRequest, res: Response): Promise<void> => {
     const pool = getPool(req);
 
     try {
+      const projectId = await getProjectId(pool, req, req.params.customerId);
+      if (!projectId) {
+        res
+          .status(400)
+          .json({ success: false, error: "A valid project is required" });
+        return;
+      }
+
       const result = await pool.query(
         `SELECT cpe.*,
-
-
-
        COALESCE(cpe.specification, b.specification) AS specification,
-
-
-
        COALESCE(cpe.part_number, b.part_number) AS part_number,
-
-
-
        b.boq_quantity,
-
-
-
        b.available_quantity as boq_available
-
-
-
        FROM customer_purchasing_entries cpe
-
-
-
        LEFT JOIN boq_items b ON b.id = cpe.boq_item_id
-
-
-
-       WHERE cpe.customer_id = $1
-
-
-
+       WHERE cpe.customer_id = $1 AND cpe.project_id = $2
        ORDER BY cpe.created_at ASC`,
-
-        [req.params.customerId],
+        [req.params.customerId, projectId],
       );
 
       res.json({ success: true, entries: result.rows });
@@ -482,28 +415,16 @@ router.get(
   },
 );
 
+// ============================================================
+// POST create entry (per customer + project)
+// ============================================================
 router.post(
   "/boq/customer/:customerId/entries",
   authenticateToken,
   async (req: AuthRequest, res: Response): Promise<void> => {
     const pool = getPool(req);
     const { customerId } = req.params;
-    const boqStatus = await pool.query(
-      `SELECT COUNT(*)::int AS total,
-          COUNT(*) FILTER (WHERE boq_locked = TRUE)::int AS locked
-   FROM boq_items
-   WHERE customer_id = $1`,
-      [customerId],
-    );
-    const total = boqStatus.rows[0].total;
-    const locked = boqStatus.rows[0].locked;
-    if (total === 0 || locked !== total) {
-      res.status(409).json({
-        success: false,
-        error: "BOQ Master must be completed before adding purchasing entries",
-      });
-      return;
-    }
+
     const {
       entry_type,
       boq_item_id,
@@ -519,12 +440,38 @@ router.post(
       res.status(400).json({ success: false, error: "Product is required" });
       return;
     }
+
     try {
+      const projectId = await getProjectId(pool, req, customerId);
+      if (!projectId) {
+        res
+          .status(400)
+          .json({ success: false, error: "A valid project is required" });
+        return;
+      }
+
+      // BOQ Master must be completed for THIS project
+      const boqStatus = await pool.query(
+        `SELECT COUNT(*)::int AS total,
+          COUNT(*) FILTER (WHERE boq_locked = TRUE)::int AS locked
+   FROM boq_items
+   WHERE customer_id = $1 AND project_id = $2`,
+        [customerId, projectId],
+      );
+      const total = boqStatus.rows[0].total;
+      const locked = boqStatus.rows[0].locked;
+      if (total === 0 || locked !== total) {
+        res.status(409).json({
+          success: false,
+          error:
+            "BOQ Master must be completed before adding purchasing entries",
+        });
+        return;
+      }
+
       let available_quantity = null;
       let shortage_quantity = 0;
-
       let fulfilledQuantity = parseFloat(required_quantity) || 0;
-
       let boqPartNumber: string | null = null;
 
       if (entry_type === "boq" && boq_item_id) {
@@ -549,17 +496,15 @@ ELSE COALESCE(
 ) AS total_requested
            FROM boq_items b
            LEFT JOIN customer_purchasing_entries cpe ON cpe.boq_item_id = b.id AND cpe.entry_type = 'boq'
-           WHERE b.id = $1
+           WHERE b.id = $1 AND b.project_id = $2
            GROUP BY b.id, b.available_quantity, b.part_number`,
-          [boq_item_id],
+          [boq_item_id, projectId],
         );
 
         if (boqResult.rows.length > 0) {
           const {
             available_quantity: boq_avail,
-
             total_requested,
-
             part_number: boqPn,
           } = boqResult.rows[0];
 
@@ -577,15 +522,8 @@ ELSE COALESCE(
 
       const result = await pool.query(
         `INSERT INTO customer_purchasing_entries
-
-
-
-    (customer_id, entry_type, boq_item_id, product, specification, part_number, available_quantity, required_quantity, shortage_quantity, required_date, description, requested_by)
-
-
-
-   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
-
+    (customer_id, entry_type, boq_item_id, product, specification, part_number, available_quantity, required_quantity, shortage_quantity, required_date, description, requested_by, project_id)
+   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
         [
           customerId,
           entry_type || "boq",
@@ -599,6 +537,7 @@ ELSE COALESCE(
           required_date || null,
           description || "",
           req.user?.username,
+          projectId,
         ],
       );
 
@@ -608,8 +547,8 @@ ELSE COALESCE(
       if (entry_type === "boq" && shortage_quantity > 0) {
         await pool.query(
           `INSERT INTO customer_purchasing_entries
-      (customer_id, entry_type, boq_item_id, product, specification, part_number, required_quantity, required_date, description, requested_by)
-     VALUES ($1,'non_boq',NULL,$2,$3,$4,$5,$6,$7,$8)`,
+      (customer_id, entry_type, boq_item_id, product, specification, part_number, required_quantity, required_date, description, requested_by, project_id)
+     VALUES ($1,'non_boq',NULL,$2,$3,$4,$5,$6,$7,$8,$9)`,
           [
             customerId,
             product.trim(),
@@ -621,6 +560,7 @@ ELSE COALESCE(
               ? `${description} — Shortage from BOQ stock`
               : "Shortage from BOQ stock",
             req.user?.username,
+            projectId,
           ],
         );
       }
@@ -632,13 +572,12 @@ ELSE COALESCE(
   },
 );
 
-// PUT update entry stage (order / approve / po / invoice / driver)
-
+// ============================================================
+// PUT update entry stage (order / approve / po / invoice / driver / site)
+// ============================================================
 router.put(
   "/boq/customer/:customerId/entries/:entryId/:action",
-
   authenticateToken,
-
   async (req: AuthRequest, res: Response): Promise<void> => {
     const { entryId, action } = req.params;
     const pool = getPool(req);
@@ -652,7 +591,6 @@ router.put(
            SET order_form_no = $1, order_notes = $2,
                order_saved_at = NOW(), order_saved_by = $3
            WHERE id = $4 RETURNING *`,
-
           [
             req.body.order_form_no || null,
             req.body.order_notes || null,
@@ -684,9 +622,6 @@ router.put(
       } else if (action === "po") {
         result = await pool.query(
           `UPDATE customer_purchasing_entries
-
-
-
            SET po_no = $1, po_saved_at = NOW(), po_saved_by = $2
            WHERE id = $3 RETURNING *`,
           [req.body.po_no || null, username, entryId],
@@ -774,7 +709,6 @@ router.put(
         );
       } else {
         res.status(400).json({ success: false, error: "Invalid action" });
-
         return;
       }
 
@@ -799,13 +733,12 @@ router.put(
   },
 );
 
+// ============================================================
 // DELETE customer entry (admin only)
-
+// ============================================================
 router.delete(
   "/boq/customer/:customerId/entries/:entryId",
-
   authenticateToken,
-
   async (req: AuthRequest, res: Response): Promise<void> => {
     if (req.user?.role !== "admin") {
       res.status(403).json({ success: false, error: "Admin only" });
@@ -824,15 +757,15 @@ router.delete(
 );
 
 // ============================================================
-// COMPLETE / LOCK BOQ MASTER FOR A CUSTOMER
+// COMPLETE / LOCK BOQ MASTER FOR A CUSTOMER'S PROJECT
 // ============================================================
-
 router.put(
   "/boq/customer/:customerId/complete",
   authenticateToken,
   async (req: AuthRequest, res: Response): Promise<void> => {
     const pool = getPool(req);
     const { customerId } = req.params;
+
     // Only admin/data-entry can complete the BOQ
     if (!["admin", "data_entry"].includes(req.user?.role || "")) {
       res.status(403).json({
@@ -841,15 +774,22 @@ router.put(
       });
       return;
     }
-    try {
-      // Make sure the customer has at least one BOQ item
 
+    try {
+      const projectId = await getProjectId(pool, req, customerId);
+      if (!projectId) {
+        res
+          .status(400)
+          .json({ success: false, error: "A valid project is required" });
+        return;
+      }
+
+      // Make sure this project has at least one BOQ item
       const checkResult = await pool.query(
         `SELECT COUNT(*)::int AS count
          FROM boq_items
-         WHERE customer_id = $1`,
-
-        [customerId],
+         WHERE customer_id = $1 AND project_id = $2`,
+        [customerId, projectId],
       );
 
       if (checkResult.rows[0].count === 0) {
@@ -859,15 +799,15 @@ router.put(
         });
         return;
       }
-      // Lock all BOQ items for this customer
 
+      // Lock only this project's BOQ items
       const result = await pool.query(
         `UPDATE boq_items
          SET boq_locked = TRUE,
              updated_at = NOW()
-         WHERE customer_id = $1
+         WHERE customer_id = $1 AND project_id = $2
          RETURNING *`,
-        [customerId],
+        [customerId, projectId],
       );
 
       res.json({

@@ -1037,10 +1037,18 @@ const CustomerPurchasingDashboard = () => {
   useEffect(() => {
     const u = localStorage.getItem("user");
     if (u) setUser(JSON.parse(u));
-    fetchEntries();
-    fetchBOQItems();
     if (!customerName) fetchCustomer();
   }, [customerId]);
+
+  useEffect(() => {
+    setEntries([]);
+    setBOQItems([]);
+    setBOQDone(false);
+    setExpandedEntryId(null);
+    if (!selectedProjectId) return;
+    fetchEntries();
+    fetchBOQItems();
+  }, [customerId, selectedProjectId]);
 
   const fetchCustomer = async () => {
     try {
@@ -1054,8 +1062,10 @@ const CustomerPurchasingDashboard = () => {
 
   const fetchEntries = async () => {
     try {
-      const r = await axios.get(BASE, { headers: hdr() });
-      setEntries(r.data.entries || []);
+      const r = await axios.get(`${API_BASE}/boq`, {
+        headers: hdr(),
+        params: { customer_id: customerId, project_id: selectedProjectId },
+      });
     } catch {}
   };
 
@@ -1226,7 +1236,11 @@ const CustomerPurchasingDashboard = () => {
       } else {
         await axios.post(
           `${API_BASE}/boq`,
-          { ...boqMasterForm, customer_id: customerId },
+          {
+            ...boqMasterForm,
+            customer_id: customerId,
+            project_id: selectedProjectId,
+          },
           { headers: writeHdr() },
         );
       }
