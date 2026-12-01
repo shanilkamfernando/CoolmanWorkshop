@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { useNavigate, useParams, useLocation } from "react-router-dom";
 import axios from "axios";
-import companyLogo from "../../assets/mainlogo.png";
 import "../customers/ProjectDashboard.css";
 import { API_BASE } from "../../config";
 import AppHeader from "../../components/AppHeader";
@@ -41,9 +40,11 @@ interface Entry {
   approved_by: string;
   approved_quantity: string;
   po_no: string;
+  po_notes: string | null;
   po_saved_at: string;
   po_saved_by: string;
   invoice_no: string;
+  invoice_amount: string | null;
   invoice_saved_at: string;
   invoice_saved_by: string;
   purchase_date: string;
@@ -61,8 +62,14 @@ interface Entry {
   site_saved_by: string | null;
 }
 
+// Delivered entries (final stage) sink to the bottom of the sheet.
+// Set to false if you want them to stay in their normal position.
+const SINK_DELIVERED_TO_BOTTOM = true;
+
+const BOQ_TEXT_COLOR = "#111827"; // items in the BOQ = black
+const NON_BOQ_TEXT_COLOR = "#dc2626"; // items not in the BOQ = red
+
 const fmtDate = (d: string) => {
-  console.log("Date received:", d);
   if (!d) return "—";
   const [y, m, day] = d.split("T")[0].split("-");
   return `${day}/${m}/${y}`;
@@ -75,6 +82,18 @@ const fmtQty = (q: any) => {
   if (isNaN(n)) return "—";
   return String(n); // parseFloat drops trailing zeros: 5.00 → 5, 5.50 → 5.5
 };
+
+// 1,500.00 style amount. Returns "—" for null/empty.
+const fmtMoney = (v: any) => {
+  if (v === null || v === undefined || v === "") return "—";
+  const n = Number(v);
+  if (isNaN(n)) return "—";
+  return n.toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+};
+
 const fmtDT = (dt: string) => {
   if (!dt) return "";
   return new Date(dt).toLocaleString("en-GB", {
@@ -85,9 +104,35 @@ const fmtDT = (dt: string) => {
   });
 };
 
+// Full requested date + time, e.g. 01/12/2026, 02:05 pm
+const fmtDateTime = (dt: string) => {
+  if (!dt) return "—";
+  const d = new Date(dt);
+  if (isNaN(d.getTime())) return "—";
+  return d.toLocaleString("en-GB", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true,
+  });
+};
+
+// Block "-", "+", and "e" in number inputs so only positive numbers can be typed
+const blockNeg = (e: React.KeyboardEvent<HTMLInputElement>) => {
+  if (["-", "+", "e", "E"].includes(e.key)) e.preventDefault();
+};
+// Clamp a typed value to >= 0 (handles paste / spinner)
+const posOnly = (v: string) => {
+  if (v === "") return "";
+  const n = parseFloat(v);
+  return isNaN(n) || n < 0 ? "0" : v;
+};
+
 const STEPS = [
   { label: "Request", icon: "📋", color: "#dc2626", bg: "#fee2e2" },
-  { label: "Approved", icon: "✓", color: "#16a34a", bg: "#dcfce7" },
+  { label: "Approval", icon: "✓", color: "#16a34a", bg: "#dcfce7" },
   { label: "Order", icon: "📝", color: "#ca8a04", bg: "#fef9c3" },
   { label: "PO", icon: "🧾", color: "#2563eb", bg: "#dbeafe" },
   { label: "Invoice", icon: "🗂️", color: "#111827", bg: "#e5e7eb" },
@@ -245,7 +290,9 @@ const EntryFlowPanel = ({
   );
 
   const renderTab = (tab: number) => {
+    // ── REQUEST ──
     if (tab === 0) {
+      const isBOQ = entry.entry_type === "boq";
       return (
         <div style={stageCard}>
           <div
@@ -268,6 +315,15 @@ const EntryFlowPanel = ({
               entry.required_date ? fmtDate(entry.required_date) : "—",
             )}
             {readOnlyDetail("Requested By", entry.requested_by)}
+            {readOnlyDetail("Requested At", fmtDateTime(entry.created_at))}
+            {readOnlyDetail(
+              "Type",
+              <span
+                style={{ color: isBOQ ? BOQ_TEXT_COLOR : NON_BOQ_TEXT_COLOR }}
+              >
+                {isBOQ ? "In BOQ" : "Not in BOQ"}
+              </span>,
+            )}
           </div>
           {entry.description && (
             <div style={{ ...detailBox, marginTop: "12px" }}>
@@ -286,6 +342,8 @@ const EntryFlowPanel = ({
         </div>
       );
     }
+
+    // ── APPROVAL ──
     if (tab === 1) {
       if (entry.approved) {
         return (
@@ -499,6 +557,7 @@ const EntryFlowPanel = ({
       );
     }
 
+    // ── ORDER ──
     if (tab === 2) {
       const locked = isStageLocked("order");
       return (
@@ -552,6 +611,7 @@ const EntryFlowPanel = ({
       );
     }
 
+    // ── PO (number + note) ──
     if (tab === 3) {
       if (!entry.approved)
         return (
@@ -567,19 +627,36 @@ const EntryFlowPanel = ({
           >
             🧾 Purchase order
           </div>
-          <div style={{ maxWidth: "450px" }}>
-            {locked || !isOffice ? (
-              readOnlyDetail("PO Number", entry.po_no)
-            ) : (
-              <>
-                {fieldLabel("PO Number")}
-                <input
-                  style={fStyle}
-                  value={draft.po_no ?? entry.po_no ?? ""}
-                  onChange={(e) => setField("po_no", e.target.value)}
-                />
-              </>
-            )}
+          <div style={stageGrid}>
+            <div>
+              {locked || !isOffice ? (
+                readOnlyDetail("PO Number", entry.po_no)
+              ) : (
+                <>
+                  {fieldLabel("PO Number")}
+                  <input
+                    style={fStyle}
+                    value={draft.po_no ?? entry.po_no ?? ""}
+                    onChange={(e) => setField("po_no", e.target.value)}
+                  />
+                </>
+              )}
+            </div>
+            <div>
+              {locked || !isOffice ? (
+                readOnlyDetail("PO Note", entry.po_notes)
+              ) : (
+                <>
+                  {fieldLabel("PO Note")}
+                  <textarea
+                    style={{ ...fStyle, minHeight: "40px", resize: "vertical" }}
+                    placeholder="Add a note for this PO..."
+                    value={draft.po_notes ?? entry.po_notes ?? ""}
+                    onChange={(e) => setField("po_notes", e.target.value)}
+                  />
+                </>
+              )}
+            </div>
           </div>
           <SavedBadge at={entry.po_saved_at} by={entry.po_saved_by} />
           {isOffice && !locked && (
@@ -588,6 +665,7 @@ const EntryFlowPanel = ({
               onClick={() =>
                 onSaveStage(entry.id, "po", {
                   po_no: draft.po_no ?? entry.po_no,
+                  po_notes: draft.po_notes ?? entry.po_notes,
                 })
               }
             >
@@ -598,6 +676,7 @@ const EntryFlowPanel = ({
       );
     }
 
+    // ── INVOICE (number + amount) ──
     if (tab === 4) {
       const locked = isStageLocked("invoice");
       return (
@@ -607,19 +686,42 @@ const EntryFlowPanel = ({
           >
             🗂️ Invoice details
           </div>
-          <div style={{ maxWidth: "450px" }}>
-            {locked || !isOffice ? (
-              readOnlyDetail("Invoice Number", entry.invoice_no)
-            ) : (
-              <>
-                {fieldLabel("Invoice Number")}
-                <input
-                  style={fStyle}
-                  value={draft.invoice_no ?? entry.invoice_no ?? ""}
-                  onChange={(e) => setField("invoice_no", e.target.value)}
-                />
-              </>
-            )}
+          <div style={stageGrid}>
+            <div>
+              {locked || !isOffice ? (
+                readOnlyDetail("Invoice Number", entry.invoice_no)
+              ) : (
+                <>
+                  {fieldLabel("Invoice Number")}
+                  <input
+                    style={fStyle}
+                    value={draft.invoice_no ?? entry.invoice_no ?? ""}
+                    onChange={(e) => setField("invoice_no", e.target.value)}
+                  />
+                </>
+              )}
+            </div>
+            <div>
+              {locked || !isOffice ? (
+                readOnlyDetail("Invoice Amount", fmtMoney(entry.invoice_amount))
+              ) : (
+                <>
+                  {fieldLabel("Invoice Amount")}
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    style={fStyle}
+                    placeholder="0.00"
+                    onKeyDown={blockNeg}
+                    value={draft.invoice_amount ?? entry.invoice_amount ?? ""}
+                    onChange={(e) =>
+                      setField("invoice_amount", posOnly(e.target.value))
+                    }
+                  />
+                </>
+              )}
+            </div>
           </div>
           <SavedBadge at={entry.invoice_saved_at} by={entry.invoice_saved_by} />
           {isOffice && !locked && (
@@ -628,6 +730,7 @@ const EntryFlowPanel = ({
               onClick={() =>
                 onSaveStage(entry.id, "invoice", {
                   invoice_no: draft.invoice_no ?? entry.invoice_no,
+                  invoice_amount: draft.invoice_amount ?? entry.invoice_amount,
                 })
               }
             >
@@ -638,6 +741,7 @@ const EntryFlowPanel = ({
       );
     }
 
+    // ── DELIVERED - STORES ──
     if (tab === 5) {
       const locked = isStageLocked("driver");
       const fields = [
@@ -757,6 +861,8 @@ const EntryFlowPanel = ({
         </div>
       );
     }
+
+    // ── DELIVERED - SITE ──
     if (tab === 6) {
       if (!entry.received_in_stores || !entry.driver_saved_at) {
         return (
@@ -905,6 +1011,30 @@ const EntryFlowPanel = ({
   );
 };
 
+type TabKey =
+  | "customer"
+  | "boq"
+  | "Item"
+  | "TransportMaster"
+  | "TransportSummary";
+
+const TABS: { key: TabKey; label: string; color: string }[] = [
+  { key: "customer", label: "📋 Customer Purchasing", color: "#667eea" },
+  { key: "boq", label: "📊 BOQ Master", color: "#0891b2" },
+  { key: "Item", label: "📑 Item Summary", color: "#0891b2" },
+  { key: "TransportMaster", label: "🚛 Transport Master", color: "#0891b2" },
+  { key: "TransportSummary", label: "📈 Transport Summary", color: "#0891b2" },
+];
+
+const emptyEntryForm = {
+  product: "",
+  specification: "",
+  part_number: "",
+  required_quantity: "",
+  required_date: "",
+  description: "",
+};
+
 const CustomerPurchasingDashboard = () => {
   const navigate = useNavigate();
   const { customerId } = useParams();
@@ -916,21 +1046,20 @@ const CustomerPurchasingDashboard = () => {
   );
   const [entries, setEntries] = useState<Entry[]>([]);
   const [boqItems, setBOQItems] = useState<BOQItem[]>([]);
-  const [showBOQForm, setShowBOQForm] = useState(false);
-  const [showNonBOQForm, setShowNonBOQForm] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [selectedBOQItem, setSelectedBOQItem] = useState<BOQItem | null>(null);
-  const [boqSearch, setBOQSearch] = useState("");
-  const [showDropdown, setShowDropdown] = useState(false);
-  const [selectedProduct, setSelectedProduct] = useState("");
   const [expandedEntryId, setExpandedEntryId] = useState<number | null>(null);
 
-  // Tab control: "customer" = the two customer tables, "boq" = BOQ master
-  const [activeTab, setActiveTab] = useState<
-    "customer" | "boq" | "Item" | "TransportMaster" | "TransportSummary"
-  >("customer");
+  // ── Unified entry form (BOQ and non-BOQ share one form) ──
+  const [showEntryForm, setShowEntryForm] = useState(false);
+  const [entryForm, setEntryForm] = useState(emptyEntryForm);
+  // "" = automatic, "none" = user chose "Not in BOQ", otherwise a BOQ item id
+  const [pickedItemId, setPickedItemId] = useState("");
+  const [showDropdown, setShowDropdown] = useState(false);
 
-  // BOQ master management (from BOQPage)
+  // Tab control
+  const [activeTab, setActiveTab] = useState<TabKey>("customer");
+
+  // BOQ master management
   const [showBOQMasterForm, setShowBOQMasterForm] = useState(false);
   const [editingBOQItem, setEditingBOQItem] = useState<BOQItem | null>(null);
   const [boqMasterForm, setBOQMasterForm] = useState({
@@ -942,24 +1071,6 @@ const CustomerPurchasingDashboard = () => {
   });
   const [savingBOQMaster, setSavingBOQMaster] = useState(false);
   const [boqDone, setBOQDone] = useState(false);
-
-  const [boqForm, setBOQForm] = useState({
-    boq_item_id: "",
-    product: "",
-    specification: "",
-    available_quantity: "",
-    required_quantity: "",
-    required_date: "",
-    description: "",
-  });
-  const [nonBOQForm, setNonBOQForm] = useState({
-    product: "",
-    specification: "",
-    part_number: "",
-    required_quantity: "",
-    required_date: "",
-    description: "",
-  });
 
   const token = () => localStorage.getItem("token");
   const hdr = () => ({ Authorization: `Bearer ${token()}` });
@@ -1031,7 +1142,7 @@ const CustomerPurchasingDashboard = () => {
 
   const isAdmin = user?.role === "admin";
   const canAddBOQ = ["admin", "data_entry"].includes(user?.role || ""); // add new items
-  const canEditBOQ = ["admin", "data_entry"].includes(user?.role || ""); // controls Actions column visibility
+  const canEditBOQ = ["admin", "data_entry"].includes(user?.role || "");
   const canViewBOQ = true; // all roles can view the BOQ Master tab
 
   useEffect(() => {
@@ -1040,11 +1151,13 @@ const CustomerPurchasingDashboard = () => {
     if (!customerName) fetchCustomer();
   }, [customerId]);
 
+  // Load data only once the project is known; clear when switching projects.
   useEffect(() => {
     setEntries([]);
     setBOQItems([]);
     setBOQDone(false);
     setExpandedEntryId(null);
+    setShowEntryForm(false);
     if (!selectedProjectId) return;
     fetchEntries();
     fetchBOQItems();
@@ -1080,101 +1193,89 @@ const CustomerPurchasingDashboard = () => {
       });
       const items: BOQItem[] = r.data.items || [];
       setBOQItems(items);
-      // Restore completion from the database whenever this dashboard is opened.
       // A BOQ is complete only if it contains items and every item is locked.
       setBOQDone(
         items.length > 0 && items.every((item) => item.boq_locked === true),
       );
     } catch (error) {
-      console.error("Failed to load BOQ completion status:", error);
+      console.error("Failed to load BOQ items:", error);
     }
   };
 
-  // Step 1: choose product
-  const handleSelectProduct = (name: string) => {
-    setSelectedProduct(name);
-    setBOQSearch(name);
+  // ── Unified entry form logic ──
+  const typedName = entryForm.product.trim().toLowerCase();
+
+  // BOQ items (of this project) whose name matches what was typed
+  const matchingItems = typedName
+    ? boqItems.filter((i) => i.item_name.trim().toLowerCase() === typedName)
+    : [];
+
+  // Same product name has several specs → the user must pick one
+  const needsSpecChoice = matchingItems.length > 1 && pickedItemId === "";
+
+  // The BOQ item this entry is linked to. null = "not in BOQ" (automatic).
+  const selectedBOQItem: BOQItem | null =
+    pickedItemId === "none"
+      ? null
+      : pickedItemId !== ""
+        ? (matchingItems.find((i) => String(i.id) === pickedItemId) ?? null)
+        : matchingItems.length === 1
+          ? matchingItems[0]
+          : null;
+
+  const showManualFields = !selectedBOQItem && !needsSpecChoice;
+
+  // Product suggestions from the BOQ list
+  const suggestions = Array.from(new Set(boqItems.map((i) => i.item_name)))
+    .filter((name) => name.toLowerCase().includes(typedName))
+    .slice(0, 50);
+
+  const remainingOfSelected = selectedBOQItem
+    ? parseFloat(String(selectedBOQItem.remaining_quantity)) || 0
+    : 0;
+  const requiredNum = parseFloat(entryForm.required_quantity) || 0;
+
+  const resetEntryForm = () => {
+    setEntryForm(emptyEntryForm);
+    setPickedItemId("");
     setShowDropdown(false);
-    setSelectedBOQItem(null);
-    setBOQForm((p) => ({
-      ...p,
-      product: name,
-      boq_item_id: "",
-      available_quantity: "",
-    }));
   };
 
-  // Step 2: choose specification (resolves the exact boq_item row)
-  const handleSelectSpec = (item: BOQItem) => {
-    setSelectedBOQItem(item);
-    setBOQForm((p) => ({
-      ...p,
-      boq_item_id: String(item.id),
-      product: item.item_name,
-      specification: item.specification || "",
-      available_quantity: String(
-        parseFloat(String(item.remaining_quantity)) || 0,
-      ),
-    }));
-  };
-
-  const handleBOQSubmit = async (e: React.FormEvent) => {
+  const handleEntrySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!boqForm.product.trim()) {
+    if (!entryForm.product.trim()) {
       alert("Product is required");
+      return;
+    }
+    if (needsSpecChoice) {
+      alert("This product has more than one specification. Please select one.");
       return;
     }
     setSaving(true);
     try {
       await axios.post(
         BASE,
-        { ...boqForm, entry_type: "boq" },
+        {
+          // The server saves it as a BOQ entry when boq_item_id is present,
+          // otherwise it automatically goes to "not in BOQ".
+          boq_item_id: selectedBOQItem ? selectedBOQItem.id : null,
+          product: selectedBOQItem
+            ? selectedBOQItem.item_name
+            : entryForm.product.trim(),
+          specification: selectedBOQItem
+            ? selectedBOQItem.specification || ""
+            : entryForm.specification,
+          part_number: selectedBOQItem ? "" : entryForm.part_number,
+          required_quantity: entryForm.required_quantity,
+          required_date: entryForm.required_date,
+          description: entryForm.description,
+        },
         { headers: writeHdr() },
       );
-      setBOQForm({
-        boq_item_id: "",
-        product: "",
-        specification: "",
-        available_quantity: "",
-        required_quantity: "",
-        required_date: "",
-        description: "",
-      });
-      setBOQSearch("");
-      setSelectedBOQItem(null);
-      setShowBOQForm(false);
+      resetEntryForm();
+      setShowEntryForm(false);
       fetchEntries();
       fetchBOQItems();
-    } catch (err: any) {
-      alert(err.response?.data?.error || err.message || "Failed to add");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleNonBOQSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!nonBOQForm.product.trim()) {
-      alert("Product is required");
-      return;
-    }
-    setSaving(true);
-    try {
-      await axios.post(
-        BASE,
-        { ...nonBOQForm, entry_type: "non_boq" },
-        { headers: writeHdr() },
-      );
-      setNonBOQForm({
-        product: "",
-        specification: "",
-        part_number: "",
-        required_quantity: "",
-        required_date: "",
-        description: "",
-      });
-      setShowNonBOQForm(false);
-      fetchEntries();
     } catch (err: any) {
       alert(err.response?.data?.error || err.message || "Failed to add");
     } finally {
@@ -1228,6 +1329,7 @@ const CustomerPurchasingDashboard = () => {
       alert(err.response?.data?.error || err.message || "Failed to approve");
     }
   };
+
   // ── BOQ MASTER handlers ──
   const handleBOQMasterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1324,40 +1426,29 @@ const CustomerPurchasingDashboard = () => {
     }
   };
 
-  const boqEntriesRaw = entries.filter((e) => e.entry_type === "boq");
-  const nonBOQEntriesRaw = entries.filter((e) => e.entry_type === "non_boq");
+  // ── One sheet: numbering and order ──
+  // No. 1 = oldest entry. The sheet shows the newest first, so No. 1 ends
+  // up at the bottom.
+  const numberById = new Map<number, number>();
+  [...entries]
+    .sort(
+      (a, b) =>
+        new Date(a.created_at).getTime() - new Date(b.created_at).getTime() ||
+        a.id - b.id,
+    )
+    .forEach((e, i) => numberById.set(e.id, i + 1));
 
-  // Delivered entries (final stage) sink to the bottom; everything else
-  // keeps its normal order.
-  const sortByDelivered = (list: Entry[]) =>
-    [...list].sort((a, b) => {
-      const aDone = getEntryStep(a) === 6 ? 1 : 0;
-      const bDone = getEntryStep(b) === 6 ? 1 : 0;
-      return aDone - bDone;
-    });
+  const sheetEntries = [...entries].sort((a, b) => {
+    if (SINK_DELIVERED_TO_BOTTOM) {
+      const d =
+        (getEntryStep(a) === 6 ? 1 : 0) - (getEntryStep(b) === 6 ? 1 : 0);
+      if (d !== 0) return d;
+    }
+    return (numberById.get(b.id) || 0) - (numberById.get(a.id) || 0);
+  });
 
-  const boqEntries = sortByDelivered(boqEntriesRaw);
-  const nonBOQEntries = sortByDelivered(nonBOQEntriesRaw);
-
-  // distinct products for this customer (by item_name)
-  const distinctProducts = Array.from(
-    new Set(boqItems.map((i) => i.item_name)),
-  ).filter((name) => name.toLowerCase().includes(boqSearch.toLowerCase()));
-
-  // specifications available under the selected product
-  const specsForProduct = boqItems.filter(
-    (i) => i.item_name === selectedProduct,
-  );
-  // Block "-", "+", and "e" in number inputs so only positive numbers can be typed
-  const blockNeg = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (["-", "+", "e", "E"].includes(e.key)) e.preventDefault();
-  };
-  // Clamp a typed value to >= 0 (handles paste / spinner)
-  const posOnly = (v: string) => {
-    if (v === "") return "";
-    const n = parseFloat(v);
-    return isNaN(n) || n < 0 ? "0" : v;
-  };
+  const boqCount = entries.filter((e) => e.entry_type === "boq").length;
+  const nonBOQCount = entries.length - boqCount;
 
   const inp: React.CSSProperties = {
     width: "100%",
@@ -1391,6 +1482,8 @@ const CustomerPurchasingDashboard = () => {
     ...extra,
   });
 
+  const sheetColSpan = isAdmin ? 13 : 12;
+
   return (
     <div className="project-dashboard">
       <AppHeader />
@@ -1417,6 +1510,23 @@ const CustomerPurchasingDashboard = () => {
           </button>
         </div>
 
+        {!selectedProjectId && (
+          <div
+            style={{
+              padding: "10px 14px",
+              background: "#fff7ed",
+              border: "1px solid #fed7aa",
+              borderRadius: "8px",
+              color: "#c2410c",
+              fontSize: "13px",
+              marginBottom: "16px",
+            }}
+          >
+            No project selected. Go back and open a project from the project
+            list.
+          </div>
+        )}
+
         {/* ── TAB BAR ── */}
         {canViewBOQ && (
           <div
@@ -1427,987 +1537,593 @@ const CustomerPurchasingDashboard = () => {
               borderBottom: "2px solid #e0e0e0",
             }}
           >
-            <button
-              onClick={() => setActiveTab("customer")}
-              style={{
-                padding: "10px 18px",
-                fontSize: "13px",
-                fontWeight: 600,
-                border: "none",
-                borderBottom:
-                  activeTab === "customer"
-                    ? "3px solid #667eea"
-                    : "3px solid transparent",
-                background: "none",
-                cursor: "pointer",
-                color: activeTab === "customer" ? "#667eea" : "#555",
-                marginBottom: "-2px",
-              }}
-            >
-              📋 Customer Purchasing
-            </button>
-            <button
-              onClick={() => setActiveTab("boq")}
-              style={{
-                padding: "10px 18px",
-                fontSize: "13px",
-                fontWeight: 600,
-                border: "none",
-                borderBottom:
-                  activeTab === "boq"
-                    ? "3px solid #0891b2"
-                    : "3px solid transparent",
-                background: "none",
-                cursor: "pointer",
-                color: activeTab === "boq" ? "#0891b2" : "#555",
-                marginBottom: "-2px",
-              }}
-            >
-              📊 BOQ Master
-            </button>
-            <button
-              onClick={() => setActiveTab("Item")}
-              style={{
-                padding: "10px 18px",
-                fontSize: "13px",
-                fontWeight: 600,
-                border: "none",
-                borderBottom:
-                  activeTab === "Item"
-                    ? "3px solid #0891b2"
-                    : "3px solid transparent",
-                background: "none",
-                cursor: "pointer",
-                color: activeTab === "Item" ? "#0891b2" : "#555",
-                marginBottom: "-2px",
-              }}
-            >
-              📑 Item Summary
-            </button>
-            <button
-              onClick={() => setActiveTab("TransportMaster")}
-              style={{
-                padding: "10px 18px",
-                fontSize: "13px",
-                fontWeight: 600,
-                border: "none",
-                borderBottom:
-                  activeTab === "TransportMaster"
-                    ? "3px solid #0891b2"
-                    : "3px solid transparent",
-                background: "none",
-                cursor: "pointer",
-                color: activeTab === "TransportMaster" ? "#0891b2" : "#555",
-                marginBottom: "-2px",
-              }}
-            >
-              🚛 Transport Master
-            </button>
-            <button
-              onClick={() => setActiveTab("TransportSummary")}
-              style={{
-                padding: "10px 18px",
-                fontSize: "13px",
-                fontWeight: 600,
-                border: "none",
-                borderBottom:
-                  activeTab === "TransportSummary"
-                    ? "3px solid #0891b2"
-                    : "3px solid transparent",
-                background: "none",
-                cursor: "pointer",
-                color: activeTab === "TransportSummary" ? "#0891b2" : "#555",
-                marginBottom: "-2px",
-              }}
-            >
-              📈 Transport Summary
-            </button>
+            {TABS.map((t) => (
+              <button
+                key={t.key}
+                onClick={() => setActiveTab(t.key)}
+                style={{
+                  padding: "10px 18px",
+                  fontSize: "13px",
+                  fontWeight: 600,
+                  border: "none",
+                  borderBottom:
+                    activeTab === t.key
+                      ? `3px solid ${t.color}`
+                      : "3px solid transparent",
+                  background: "none",
+                  cursor: "pointer",
+                  color: activeTab === t.key ? t.color : "#555",
+                  marginBottom: "-2px",
+                }}
+              >
+                {t.label}
+              </button>
+            ))}
           </div>
         )}
 
-        {/* ══ CUSTOMER TAB ══ */}
+        {/* ══ CUSTOMER TAB: ONE SHEET ══ */}
         {activeTab === "customer" && (
-          <>
-            {/* ── TABLE 1: Items in BOQ ── */}
-            <div style={{ marginBottom: "32px" }}>
+          <div>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                marginBottom: "12px",
+              }}
+            >
+              <div>
+                <h3 style={{ margin: 0, fontSize: "1rem", fontWeight: 700 }}>
+                  Purchasing Entries
+                </h3>
+                <p
+                  style={{
+                    margin: "2px 0 0",
+                    fontSize: "12px",
+                    color: "#6b7280",
+                  }}
+                >
+                  {entries.length} entries ·{" "}
+                  <span style={{ color: BOQ_TEXT_COLOR, fontWeight: 600 }}>
+                    {boqCount} in BOQ
+                  </span>{" "}
+                  ·{" "}
+                  <span style={{ color: NON_BOQ_TEXT_COLOR, fontWeight: 600 }}>
+                    {nonBOQCount} not in BOQ
+                  </span>
+                </p>
+              </div>
+              {boqDone && !showEntryForm && (
+                <button
+                  className="btn-save-project"
+                  onClick={async () => {
+                    await fetchBOQItems();
+                    setShowEntryForm(true);
+                  }}
+                >
+                  + Add Entry
+                </button>
+              )}
+            </div>
+
+            {!boqDone && (
               <div
                 style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
+                  padding: "10px 14px",
+                  background: "#fff7ed",
+                  border: "1px solid #fed7aa",
+                  borderRadius: "8px",
+                  color: "#c2410c",
+                  fontSize: "13px",
                   marginBottom: "12px",
                 }}
               >
-                <div>
-                  <h3 style={{ margin: 0, fontSize: "1rem", fontWeight: 700 }}>
-                    Items in BOQ
-                  </h3>
-                  <p
-                    style={{
-                      margin: "2px 0 0",
-                      fontSize: "12px",
-                      color: "#6b7280",
-                    }}
-                  >
-                    {boqEntries.length} entries
-                  </p>
-                </div>
-                {boqDone && !showBOQForm && (
-                  <button
-                    className="btn-save-project"
-                    onClick={async () => {
-                      await fetchBOQItems();
-                      setShowBOQForm(true);
-                    }}
-                  >
-                    + Add Entry
-                  </button>
-                )}
+                🔒 Customer Purchasing is locked until the BOQ Master is
+                completed.
               </div>
+            )}
 
-              {!boqDone && (
-                <div
-                  style={{
-                    padding: "10px 14px",
-                    background: "#fff7ed",
-                    border: "1px solid #fed7aa",
-                    borderRadius: "8px",
-                    color: "#c2410c",
-                    fontSize: "13px",
-                  }}
-                >
-                  🔒 Customer Purchasing is locked until the BOQ Master is
-                  completed.
-                </div>
-              )}
-              {/* BOQ Add Form */}
-              {showBOQForm && (
-                <div
-                  style={{
-                    background: "#fff",
-                    border: "1px solid #e5e7eb",
-                    borderRadius: "12px",
-                    padding: "20px 24px",
-                    marginBottom: "16px",
-                    boxShadow: "0 1px 4px rgba(0,0,0,0.06)",
-                  }}
-                >
-                  <form onSubmit={handleBOQSubmit}>
-                    <div
-                      style={{
-                        display: "grid",
-                        gridTemplateColumns:
-                          "repeat(auto-fill, minmax(180px, 1fr))",
-                        gap: "12px",
-                        marginBottom: "16px",
-                      }}
-                    >
-                      {/* Searchable BOQ product dropdown */}
-                      {/* Step 1: Product dropdown */}
-                      <div
-                        style={{ position: "relative", gridColumn: "span 2" }}
-                      >
-                        <label style={lbl}>Product (BOQ) *</label>
-                        <input
-                          value={boqSearch}
-                          placeholder="Search products..."
-                          style={inp}
-                          onChange={(e) => {
-                            setBOQSearch(e.target.value);
-                            setShowDropdown(true);
-                            setSelectedProduct("");
-                            setSelectedBOQItem(null);
-                            setBOQForm((p) => ({
-                              ...p,
-                              boq_item_id: "",
-                              product: "",
-                              specification: "",
-                              available_quantity: "",
-                            }));
+            {/* ── ONE ADD-ENTRY FORM ── */}
+            {showEntryForm && (
+              <div
+                style={{
+                  background: "#fff",
+                  border: "1px solid #e5e7eb",
+                  borderRadius: "12px",
+                  padding: "20px 24px",
+                  marginBottom: "16px",
+                  boxShadow: "0 1px 4px rgba(0,0,0,0.06)",
+                }}
+              >
+                <form onSubmit={handleEntrySubmit}>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns:
+                        "repeat(auto-fill, minmax(180px, 1fr))",
+                      gap: "12px",
+                      marginBottom: "16px",
+                    }}
+                  >
+                    {/* Product: type anything; suggestions come from the BOQ */}
+                    <div style={{ position: "relative", gridColumn: "span 2" }}>
+                      <label style={lbl}>Product *</label>
+                      <input
+                        value={entryForm.product}
+                        placeholder="Search the BOQ or type a new product..."
+                        style={inp}
+                        onChange={(e) => {
+                          setEntryForm((p) => ({
+                            ...p,
+                            product: e.target.value,
+                          }));
+                          setPickedItemId("");
+                          setShowDropdown(true);
+                        }}
+                        onFocus={() => setShowDropdown(true)}
+                      />
+                      {showDropdown && suggestions.length > 0 && (
+                        <div
+                          style={{
+                            position: "absolute",
+                            top: "100%",
+                            left: 0,
+                            right: 0,
+                            background: "#fff",
+                            border: "1px solid #e5e7eb",
+                            borderRadius: "8px",
+                            boxShadow: "0 4px 12px rgba(0,0,0,0.1)",
+                            zIndex: 100,
+                            maxHeight: "200px",
+                            overflowY: "auto",
                           }}
-                          onFocus={() => setShowDropdown(true)}
-                        />
-                        {showDropdown && distinctProducts.length > 0 && (
-                          <div
-                            style={{
-                              position: "absolute",
-                              top: "100%",
-                              left: 0,
-                              right: 0,
-                              background: "#fff",
-                              border: "1px solid #e5e7eb",
-                              borderRadius: "8px",
-                              boxShadow: "0 4px 12px rgba(0,0,0,0.1)",
-                              zIndex: 100,
-                              maxHeight: "200px",
-                              overflowY: "auto",
-                            }}
-                          >
-                            {distinctProducts.map((name) => (
-                              <div
-                                key={name}
-                                onClick={() => handleSelectProduct(name)}
-                                style={{
-                                  padding: "10px 14px",
-                                  cursor: "pointer",
-                                  borderBottom: "1px solid #f3f4f6",
-                                  fontSize: "13px",
-                                  fontWeight: 500,
-                                }}
-                                onMouseEnter={(e) =>
-                                  (e.currentTarget.style.background = "#f9fafb")
-                                }
-                                onMouseLeave={(e) =>
-                                  (e.currentTarget.style.background = "#fff")
-                                }
-                              >
-                                {name}
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
+                        >
+                          {suggestions.map((name) => (
+                            <div
+                              key={name}
+                              onClick={() => {
+                                setEntryForm((p) => ({ ...p, product: name }));
+                                setPickedItemId("");
+                                setShowDropdown(false);
+                              }}
+                              style={{
+                                padding: "10px 14px",
+                                cursor: "pointer",
+                                borderBottom: "1px solid #f3f4f6",
+                                fontSize: "13px",
+                                fontWeight: 500,
+                              }}
+                              onMouseEnter={(e) =>
+                                (e.currentTarget.style.background = "#f9fafb")
+                              }
+                              onMouseLeave={(e) =>
+                                (e.currentTarget.style.background = "#fff")
+                              }
+                            >
+                              {name}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
 
-                      {/* Step 2: Specification dropdown */}
+                    {/* Specification: dropdown when the product is in the BOQ */}
+                    {matchingItems.length > 0 && (
                       <div style={{ gridColumn: "span 2" }}>
                         <label style={lbl}>Specification *</label>
                         <select
-                          value={boqForm.boq_item_id}
+                          value={
+                            pickedItemId !== ""
+                              ? pickedItemId
+                              : matchingItems.length === 1
+                                ? String(matchingItems[0].id)
+                                : ""
+                          }
                           style={inp}
-                          disabled={!selectedProduct}
-                          onChange={(e) => {
-                            const item = specsForProduct.find(
-                              (i) => String(i.id) === e.target.value,
-                            );
-                            if (item) handleSelectSpec(item);
-                          }}
+                          onChange={(e) => setPickedItemId(e.target.value)}
                         >
-                          <option value="">
-                            {selectedProduct
-                              ? "Select specification..."
-                              : "Select a product first"}
-                          </option>
-                          {specsForProduct.map((item) => (
+                          {matchingItems.length > 1 && (
+                            <option value="">Select specification...</option>
+                          )}
+                          {matchingItems.map((item) => (
                             <option key={item.id} value={item.id}>
                               {item.specification || "(no spec)"} — Remaining:{" "}
                               {fmtQty(item.remaining_quantity)}
                             </option>
                           ))}
+                          <option value="none">
+                            Not in BOQ — enter manually
+                          </option>
                         </select>
                       </div>
+                    )}
 
+                    {/* Manual spec / part no: only when the item is not in the BOQ */}
+                    {showManualFields && (
+                      <>
+                        <div>
+                          <label style={lbl}>Specification</label>
+                          <input
+                            value={entryForm.specification}
+                            style={inp}
+                            placeholder="e.g. 2HP, 220V"
+                            onChange={(e) =>
+                              setEntryForm((p) => ({
+                                ...p,
+                                specification: e.target.value,
+                              }))
+                            }
+                          />
+                        </div>
+                        <div>
+                          <label style={lbl}>Part Number</label>
+                          <input
+                            value={entryForm.part_number}
+                            style={inp}
+                            placeholder="Part no."
+                            onChange={(e) =>
+                              setEntryForm((p) => ({
+                                ...p,
+                                part_number: e.target.value,
+                              }))
+                            }
+                          />
+                        </div>
+                      </>
+                    )}
+
+                    {/* Available qty only makes sense for BOQ items */}
+                    {selectedBOQItem && (
                       <div>
                         <label style={lbl}>Available Qty</label>
                         <input
-                          value={boqForm.available_quantity}
+                          value={String(remainingOfSelected)}
                           style={{
                             ...inp,
                             background: "#f9fafb",
                             color: "#6b7280",
                           }}
                           readOnly
-                          placeholder="Auto-filled"
                         />
                       </div>
-                      <div>
-                        <label style={lbl}>Required Qty *</label>
-                        <input
-                          type="number"
-                          min="0"
-                          value={boqForm.required_quantity}
-                          style={inp}
-                          placeholder="0"
-                          onKeyDown={blockNeg}
-                          onChange={(e) =>
-                            setBOQForm((p) => ({
-                              ...p,
-                              required_quantity: posOnly(e.target.value),
-                            }))
-                          }
-                        />
-                      </div>
-                      <div>
-                        <label style={lbl}>Required Date</label>
-                        <input
-                          type="date"
-                          value={boqForm.required_date}
-                          style={inp}
-                          onChange={(e) =>
-                            setBOQForm((p) => ({
-                              ...p,
-                              required_date: e.target.value,
-                            }))
-                          }
-                        />
-                      </div>
-                      <div style={{ gridColumn: "span 2" }}>
-                        <label style={lbl}>Description</label>
-                        <input
-                          value={boqForm.description}
-                          style={inp}
-                          placeholder="Description"
-                          onChange={(e) =>
-                            setBOQForm((p) => ({
-                              ...p,
-                              description: e.target.value,
-                            }))
-                          }
-                        />
-                      </div>
-                    </div>
-
-                    {/* Show shortage warning */}
-                    {selectedBOQItem &&
-                      boqForm.required_quantity &&
-                      parseFloat(boqForm.required_quantity) >
-                        selectedBOQItem.remaining_quantity && (
-                        <div
-                          style={{
-                            background: "#fef2f2",
-                            border: "1px solid #fecaca",
-                            borderRadius: "8px",
-                            padding: "10px 14px",
-                            marginBottom: "12px",
-                            fontSize: "13px",
-                            color: "#dc2626",
-                          }}
-                        >
-                          ⚠️ Shortage: Required{" "}
-                          <strong>{boqForm.required_quantity}</strong> but only{" "}
-                          <strong>{selectedBOQItem.remaining_quantity}</strong>{" "}
-                          available in BOQ.{" "}
-                          <strong>{selectedBOQItem.remaining_quantity}</strong>{" "}
-                          will be recorded here, and the remaining{" "}
-                          <strong>
-                            {parseFloat(boqForm.required_quantity) -
-                              selectedBOQItem.remaining_quantity}
-                          </strong>{" "}
-                          will be added to "Items Not in BOQ."
-                        </div>
-                      )}
-
-                    <div style={{ display: "flex", gap: "8px" }}>
-                      <button
-                        type="submit"
-                        className="btn-save-project"
-                        disabled={saving || !selectedBOQItem}
-                      >
-                        {saving ? "Saving..." : "✓ Add Entry"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-back"
-                        onClick={() => {
-                          setShowBOQForm(false);
-                          setBOQSearch("");
-                          setSelectedBOQItem(null);
-                        }}
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </form>
-                </div>
-              )}
-
-              {/* BOQ Entries Table */}
-              <div
-                style={{
-                  background: "#fff",
-                  borderRadius: "12px",
-                  border: "1px solid #e5e7eb",
-                  overflow: "hidden",
-                }}
-              >
-                <table style={{ width: "100%", borderCollapse: "collapse" }}>
-                  <thead>
-                    <tr>
-                      <th style={{ ...th, width: "30px" }}></th>
-                      <th style={{ ...th, width: "50px" }}>No</th>
-                      <th style={th}>Product</th>
-                      <th style={th}>Specification</th>
-                      <th style={th}>Part No</th>
-                      <th style={th}>Available Qty</th>
-                      <th style={th}>Required Qty</th>
-                      <th style={th}>Required Date</th>
-                      <th style={th}>Description</th>
-                      <th style={th}>Delivered Location</th>
-                      <th style={th}>Requested By</th>
-                      {isAdmin && <th style={th}></th>}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {boqEntries.length === 0 ? (
-                      <tr>
-                        <td
-                          colSpan={isAdmin ? 12 : 11}
-                          style={td({
-                            textAlign: "center",
-                            color: "#9ca3af",
-                            padding: "40px",
-                          })}
-                        >
-                          No BOQ entries yet.
-                        </td>
-                      </tr>
-                    ) : (
-                      boqEntries.map((entry, idx) => {
-                        const stage = STEPS[getEntryStep(entry)];
-                        const isDelivered = getEntryStep(entry) === 6;
-
-                        return (
-                          <React.Fragment key={entry.id}>
-                            {/* Normal row */}
-                            <tr
-                              style={{
-                                background: isDelivered ? "#f3f4f6" : "#fff",
-                                opacity: isDelivered ? 0.55 : 1,
-                              }}
-                              onMouseEnter={(e) =>
-                                (e.currentTarget.style.background = isDelivered
-                                  ? "#f3f4f6"
-                                  : "#f9fafb")
-                              }
-                              onMouseLeave={(e) =>
-                                (e.currentTarget.style.background = isDelivered
-                                  ? "#f3f4f6"
-                                  : "#fff")
-                              }
-                            >
-                              <td
-                                style={td({
-                                  width: "30px",
-                                  textAlign: "center",
-                                  cursor: "pointer",
-                                })}
-                                onClick={() =>
-                                  setExpandedEntryId(
-                                    expandedEntryId === entry.id
-                                      ? null
-                                      : entry.id,
-                                  )
-                                }
-                              >
-                                <span
-                                  style={{
-                                    display: "inline-block",
-                                    transition: "transform 0.2s",
-                                    transform:
-                                      expandedEntryId === entry.id
-                                        ? "rotate(90deg)"
-                                        : "none",
-                                    color: stage.color,
-                                    fontWeight: 700,
-                                  }}
-                                >
-                                  ▶
-                                </span>
-                              </td>
-                              <td
-                                style={td({
-                                  width: "50px",
-                                  textAlign: "center",
-                                  color: isDelivered ? "#9ca3af" : "#374151",
-                                })}
-                              >
-                                {idx + 1}
-                              </td>
-                              <td style={td({ fontWeight: 500 })}>
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    gap: "8px",
-                                  }}
-                                >
-                                  <span>{entry.product}</span>
-                                  <span
-                                    style={{
-                                      fontSize: "10px",
-                                      fontWeight: 700,
-                                      color: stage.color,
-                                      background: stage.bg,
-                                      padding: "2px 8px",
-                                      borderRadius: "4px",
-                                      whiteSpace: "nowrap",
-                                    }}
-                                  >
-                                    {stage.label}
-                                  </span>
-                                </div>
-                              </td>
-                              <td style={td()}>{entry.specification || "—"}</td>
-                              <td style={td()}>{entry.part_number || "—"}</td>
-                              <td style={td()}>
-                                {fmtQty(entry.available_quantity ?? "—")}
-                              </td>
-                              <td style={td({ fontWeight: 600 })}>
-                                {fmtQty(entry.required_quantity)}
-                              </td>
-                              <td style={td()}>
-                                {entry.required_date
-                                  ? fmtDate(entry.required_date)
-                                  : "—"}
-                              </td>
-                              <td
-                                style={td({ color: "#6b7280", width: "500px" })}
-                              >
-                                {entry.description || "—"}
-                              </td>
-                              <td style={td()}>
-                                {entry.delivered_location || "—"}
-                              </td>
-                              <td style={td()}>{entry.requested_by || "—"}</td>
-                              {isAdmin && (
-                                <td style={td({ textAlign: "center" })}>
-                                  <button
-                                    onClick={() => handleDelete(entry.id)}
-                                    style={{
-                                      background: "none",
-                                      border: "none",
-                                      cursor: "pointer",
-                                      color: "#d1d5db",
-                                      fontSize: "16px",
-                                    }}
-                                    onMouseEnter={(e) =>
-                                      (e.currentTarget.style.color = "#ef4444")
-                                    }
-                                    onMouseLeave={(e) =>
-                                      (e.currentTarget.style.color = "#d1d5db")
-                                    }
-                                  >
-                                    🗑️
-                                  </button>
-                                </td>
-                              )}
-                            </tr>
-
-                            {expandedEntryId === entry.id && (
-                              <tr>
-                                <td
-                                  colSpan={isAdmin ? 12 : 11}
-                                  style={{ padding: 0 }}
-                                >
-                                  <EntryFlowPanel
-                                    entry={entry}
-                                    userRole={user?.role || "user"}
-                                    onSaveStage={handleSaveStage}
-                                    onApprove={handleApprove}
-                                  />
-                                </td>
-                              </tr>
-                            )}
-                          </React.Fragment>
-                        );
-                      })
                     )}
-                  </tbody>
-                </table>
-              </div>
-            </div>
 
-            {/* ── TABLE 2: Items NOT in BOQ ── */}
-            <div>
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  marginBottom: "12px",
-                }}
-              >
-                <div>
-                  <h3 style={{ margin: 0, fontSize: "1rem", fontWeight: 700 }}>
-                    Items Not in BOQ
-                  </h3>
-                  <p
-                    style={{
-                      margin: "2px 0 0",
-                      fontSize: "12px",
-                      color: "#6b7280",
-                    }}
-                  >
-                    {nonBOQEntries.length} entries
-                  </p>
-                </div>
-                {!showNonBOQForm && (
-                  <button
-                    className="btn-save-project"
-                    style={{ background: "#ea580c" }}
-                    onClick={() => setShowNonBOQForm(true)}
-                  >
-                    + Add Entry
-                  </button>
-                )}
-              </div>
+                    <div>
+                      <label style={lbl}>Required Qty *</label>
+                      <input
+                        type="number"
+                        min="0"
+                        value={entryForm.required_quantity}
+                        style={inp}
+                        placeholder="0"
+                        onKeyDown={blockNeg}
+                        onChange={(e) =>
+                          setEntryForm((p) => ({
+                            ...p,
+                            required_quantity: posOnly(e.target.value),
+                          }))
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label style={lbl}>Required Date</label>
+                      <input
+                        type="date"
+                        value={entryForm.required_date}
+                        style={inp}
+                        onChange={(e) =>
+                          setEntryForm((p) => ({
+                            ...p,
+                            required_date: e.target.value,
+                          }))
+                        }
+                      />
+                    </div>
+                    <div style={{ gridColumn: "span 2" }}>
+                      <label style={lbl}>Description</label>
+                      <input
+                        value={entryForm.description}
+                        style={inp}
+                        placeholder="Description"
+                        onChange={(e) =>
+                          setEntryForm((p) => ({
+                            ...p,
+                            description: e.target.value,
+                          }))
+                        }
+                      />
+                    </div>
+                  </div>
 
-              {/* Non-BOQ Add Form */}
-              {showNonBOQForm && (
-                <div
-                  style={{
-                    background: "#fff",
-                    border: "1px solid #fed7aa",
-                    borderRadius: "12px",
-                    padding: "20px 24px",
-                    marginBottom: "16px",
-                    boxShadow: "0 1px 4px rgba(0,0,0,0.06)",
-                  }}
-                >
-                  <form onSubmit={handleNonBOQSubmit}>
+                  {/* Where will this entry go? */}
+                  {entryForm.product.trim() && !needsSpecChoice && (
                     <div
                       style={{
-                        display: "grid",
-                        gridTemplateColumns:
-                          "repeat(auto-fill, minmax(180px, 1fr))",
-                        gap: "12px",
-                        marginBottom: "16px",
+                        marginBottom: "12px",
+                        fontSize: "13px",
+                        fontWeight: 600,
+                        color: selectedBOQItem
+                          ? BOQ_TEXT_COLOR
+                          : NON_BOQ_TEXT_COLOR,
                       }}
                     >
-                      <div>
-                        <label style={lbl}>Product *</label>
-                        <input
-                          value={nonBOQForm.product}
-                          style={inp}
-                          placeholder="Product name"
-                          onChange={(e) =>
-                            setNonBOQForm((p) => ({
-                              ...p,
-                              product: e.target.value,
-                            }))
-                          }
-                          required
-                        />
-                      </div>
-                      <div>
-                        <label style={lbl}>Specification</label>
-                        <input
-                          value={nonBOQForm.specification}
-                          style={inp}
-                          placeholder="e.g. 2HP, 220V"
-                          onChange={(e) =>
-                            setNonBOQForm((p) => ({
-                              ...p,
-                              specification: e.target.value,
-                            }))
-                          }
-                        />
-                      </div>
-                      <div>
-                        <label style={lbl}>Part Number</label>
-                        <input
-                          value={nonBOQForm.part_number}
-                          style={inp}
-                          placeholder="Part no."
-                          onChange={(e) =>
-                            setNonBOQForm((p) => ({
-                              ...p,
-                              part_number: e.target.value,
-                            }))
-                          }
-                        />
-                      </div>
-                      <div>
-                        <label style={lbl}>Quantity</label>
-                        <input
-                          type="number"
-                          min="0"
-                          value={nonBOQForm.required_quantity}
-                          style={inp}
-                          placeholder="0"
-                          onKeyDown={blockNeg}
-                          onChange={(e) =>
-                            setNonBOQForm((p) => ({
-                              ...p,
-                              required_quantity: posOnly(e.target.value),
-                            }))
-                          }
-                        />
-                      </div>
-                      <div>
-                        <label style={lbl}>Required Date</label>
-                        <input
-                          type="date"
-                          value={nonBOQForm.required_date}
-                          style={inp}
-                          onChange={(e) =>
-                            setNonBOQForm((p) => ({
-                              ...p,
-                              required_date: e.target.value,
-                            }))
-                          }
-                        />
-                      </div>
-                      <div style={{ gridColumn: "span 2" }}>
-                        <label style={lbl}>Description</label>
-                        <input
-                          value={nonBOQForm.description}
-                          style={inp}
-                          placeholder="Description"
-                          onChange={(e) =>
-                            setNonBOQForm((p) => ({
-                              ...p,
-                              description: e.target.value,
-                            }))
-                          }
-                        />
-                      </div>
+                      {selectedBOQItem
+                        ? "✓ This item is in the BOQ. It will be saved as a BOQ entry."
+                        : "This item is not in the BOQ. It will be saved as Not in BOQ."}
                     </div>
-                    <div style={{ display: "flex", gap: "8px" }}>
-                      <button
-                        type="submit"
-                        className="btn-save-project"
-                        style={{ background: "#ea580c" }}
-                        disabled={saving}
-                      >
-                        {saving ? "Saving..." : "✓ Add Entry"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-back"
-                        onClick={() => setShowNonBOQForm(false)}
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </form>
-                </div>
-              )}
+                  )}
 
-              {/* Non-BOQ Table */}
-              <div
-                style={{
-                  background: "#fff",
-                  borderRadius: "12px",
-                  border: "1px solid #fed7aa",
-                  overflow: "hidden",
-                }}
-              >
-                <table style={{ width: "100%", borderCollapse: "collapse" }}>
-                  <thead>
+                  {/* Shortage warning (BOQ items only) */}
+                  {selectedBOQItem &&
+                    entryForm.required_quantity &&
+                    requiredNum > remainingOfSelected && (
+                      <div
+                        style={{
+                          background: "#fef2f2",
+                          border: "1px solid #fecaca",
+                          borderRadius: "8px",
+                          padding: "10px 14px",
+                          marginBottom: "12px",
+                          fontSize: "13px",
+                          color: "#dc2626",
+                        }}
+                      >
+                        ⚠️ Shortage: Required{" "}
+                        <strong>{entryForm.required_quantity}</strong> but only{" "}
+                        <strong>{remainingOfSelected}</strong> available in BOQ.{" "}
+                        <strong>{remainingOfSelected}</strong> will be recorded
+                        as a BOQ entry, and the remaining{" "}
+                        <strong>{requiredNum - remainingOfSelected}</strong>{" "}
+                        will be added as Not in BOQ.
+                      </div>
+                    )}
+
+                  <div style={{ display: "flex", gap: "8px" }}>
+                    <button
+                      type="submit"
+                      className="btn-save-project"
+                      disabled={
+                        saving ||
+                        !entryForm.product.trim() ||
+                        needsSpecChoice ||
+                        !selectedProjectId
+                      }
+                    >
+                      {saving ? "Saving..." : "✓ Add Entry"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-back"
+                      onClick={() => {
+                        resetEntryForm();
+                        setShowEntryForm(false);
+                      }}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
+
+            {/* ── THE SHEET ── */}
+            <div
+              style={{
+                background: "#fff",
+                borderRadius: "12px",
+                border: "1px solid #e5e7eb",
+                overflow: "hidden",
+              }}
+            >
+              <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                <thead>
+                  <tr>
+                    <th style={{ ...th, width: "30px" }}></th>
+                    <th style={{ ...th, width: "50px" }}>No</th>
+                    <th style={th}>Product</th>
+                    <th style={th}>Specification</th>
+                    <th style={th}>Part No</th>
+                    <th style={th}>Available Qty</th>
+                    <th style={th}>Required Qty</th>
+                    <th style={th}>Required Date</th>
+                    <th style={th}>Requested At</th>
+                    <th style={th}>Description</th>
+                    <th style={th}>Delivered Location</th>
+                    <th style={th}>Requested By</th>
+                    {isAdmin && <th style={th}></th>}
+                  </tr>
+                </thead>
+                <tbody>
+                  {sheetEntries.length === 0 ? (
                     <tr>
-                      <th
-                        style={{ ...th, background: "#fff7ed", width: "30px" }}
-                      ></th>
-                      <th
-                        style={{ ...th, background: "#fff7ed", width: "50px" }}
+                      <td
+                        colSpan={sheetColSpan}
+                        style={td({
+                          textAlign: "center",
+                          color: "#9ca3af",
+                          padding: "40px",
+                        })}
                       >
-                        No
-                      </th>
-                      <th style={{ ...th, background: "#fff7ed" }}>Product</th>
-                      <th style={{ ...th, background: "#fff7ed" }}>
-                        Specification
-                      </th>
-                      <th style={{ ...th, background: "#fff7ed" }}>Part No</th>
-                      <th style={{ ...th, background: "#fff7ed" }}>Quantity</th>
-                      <th style={{ ...th, background: "#fff7ed" }}>
-                        Required Date
-                      </th>
-                      <th style={{ ...th, background: "#fff7ed" }}>
-                        Description
-                      </th>
-                      <th style={{ ...th, background: "#fff7ed" }}>
-                        Delivered Location
-                      </th>
-                      <th style={{ ...th, background: "#fff7ed" }}>
-                        Requested By
-                      </th>
-                      {isAdmin && (
-                        <th style={{ ...th, background: "#fff7ed" }}></th>
-                      )}
+                        No entries yet.
+                      </td>
                     </tr>
-                  </thead>
-                  <tbody>
-                    {nonBOQEntries.length === 0 ? (
-                      <tr>
-                        <td
-                          colSpan={isAdmin ? 11 : 10}
-                          style={td({
-                            textAlign: "center",
-                            color: "#9ca3af",
-                            padding: "40px",
-                          })}
-                        >
-                          No non-BOQ entries yet.
-                        </td>
-                      </tr>
-                    ) : (
-                      nonBOQEntries.map((entry, idx) => {
-                        const isShortage = (entry.description || "").includes(
-                          "Shortage from BOQ stock",
-                        );
-                        const stage = STEPS[getEntryStep(entry)];
-                        const isDelivered = getEntryStep(entry) === 6;
-                        const baseColor = isDelivered
-                          ? "#f3f4f6"
-                          : isShortage
-                            ? "#fef2f2"
-                            : "#fff";
-                        const hoverColor = isDelivered
-                          ? "#f3f4f6"
-                          : isShortage
-                            ? "#fee2e2"
-                            : "#fff7ed";
+                  ) : (
+                    sheetEntries.map((entry) => {
+                      const stage = STEPS[getEntryStep(entry)];
+                      const isDelivered = getEntryStep(entry) === 6;
+                      const isBOQ = entry.entry_type === "boq";
+                      const isShortage = (entry.description || "").includes(
+                        "Shortage from BOQ stock",
+                      );
+                      // BOQ rows are black, not-in-BOQ rows are red
+                      const rowColor = isBOQ
+                        ? BOQ_TEXT_COLOR
+                        : NON_BOQ_TEXT_COLOR;
 
-                        return (
-                          <React.Fragment key={entry.id}>
-                            <tr
-                              style={{
-                                background: baseColor,
-                                opacity: isDelivered ? 0.55 : 1,
-                              }}
-                              onMouseEnter={(e) =>
-                                (e.currentTarget.style.background = hoverColor)
-                              }
-                              onMouseLeave={(e) =>
-                                (e.currentTarget.style.background = baseColor)
+                      return (
+                        <React.Fragment key={entry.id}>
+                          <tr
+                            style={{
+                              background: isDelivered ? "#f3f4f6" : "#fff",
+                              opacity: isDelivered ? 0.55 : 1,
+                              color: rowColor,
+                            }}
+                            onMouseEnter={(e) =>
+                              (e.currentTarget.style.background = isDelivered
+                                ? "#f3f4f6"
+                                : "#f9fafb")
+                            }
+                            onMouseLeave={(e) =>
+                              (e.currentTarget.style.background = isDelivered
+                                ? "#f3f4f6"
+                                : "#fff")
+                            }
+                          >
+                            <td
+                              style={td({
+                                width: "30px",
+                                textAlign: "center",
+                                cursor: "pointer",
+                              })}
+                              onClick={() =>
+                                setExpandedEntryId(
+                                  expandedEntryId === entry.id
+                                    ? null
+                                    : entry.id,
+                                )
                               }
                             >
-                              <td
-                                style={td({
-                                  width: "30px",
-                                  textAlign: "center",
-                                  cursor: "pointer",
-                                })}
-                                onClick={() =>
-                                  setExpandedEntryId(
+                              <span
+                                style={{
+                                  display: "inline-block",
+                                  transition: "transform 0.2s",
+                                  transform:
                                     expandedEntryId === entry.id
-                                      ? null
-                                      : entry.id,
-                                  )
-                                }
+                                      ? "rotate(90deg)"
+                                      : "none",
+                                  color: stage.color,
+                                  fontWeight: 700,
+                                }}
                               >
+                                ▶
+                              </span>
+                            </td>
+                            <td
+                              style={td({
+                                width: "50px",
+                                textAlign: "center",
+                                fontWeight: 600,
+                              })}
+                            >
+                              {numberById.get(entry.id)}
+                            </td>
+                            <td style={td({ fontWeight: 600 })}>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: "8px",
+                                  flexWrap: "wrap",
+                                }}
+                              >
+                                <span>{entry.product}</span>
                                 <span
                                   style={{
-                                    display: "inline-block",
-                                    transition: "transform 0.2s",
-                                    transform:
-                                      expandedEntryId === entry.id
-                                        ? "rotate(90deg)"
-                                        : "none",
-                                    color: stage.color,
+                                    fontSize: "10px",
                                     fontWeight: 700,
+                                    color: stage.color,
+                                    background: stage.bg,
+                                    padding: "2px 8px",
+                                    borderRadius: "4px",
+                                    whiteSpace: "nowrap",
                                   }}
                                 >
-                                  ▶
+                                  {stage.label}
                                 </span>
-                              </td>
-                              <td
-                                style={td({
-                                  width: "50px",
-                                  textAlign: "center",
-                                  color: isDelivered ? "#9ca3af" : "#374151",
-                                })}
-                              >
-                                {idx + 1}
-                              </td>
-                              <td
-                                style={td({
-                                  fontWeight: 600,
-                                  color: "#ea580c",
-                                })}
-                              >
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    gap: "8px",
-                                    flexWrap: "wrap",
-                                  }}
-                                >
+                                {isShortage && (
                                   <span
                                     style={{
                                       fontSize: "10px",
                                       fontWeight: 700,
-                                      color: stage.color,
-                                      background: stage.bg,
-                                      padding: "2px 8px",
+                                      background: "#fecaca",
+                                      color: "#dc2626",
+                                      padding: "1px 6px",
                                       borderRadius: "4px",
-                                      whiteSpace: "nowrap",
                                     }}
                                   >
-                                    {stage.label}
+                                    SHORTAGE
                                   </span>
-                                  <span>{entry.product}</span>
-                                  {isShortage && (
-                                    <span
-                                      style={{
-                                        fontSize: "10px",
-                                        fontWeight: 700,
-                                        background: "#fecaca",
-                                        color: "#dc2626",
-                                        padding: "1px 6px",
-                                        borderRadius: "4px",
-                                      }}
-                                    >
-                                      SHORTAGE
-                                    </span>
-                                  )}
-                                </div>
-                              </td>
-                              <td style={td()}>{entry.specification || "—"}</td>
-                              <td style={td()}>{entry.part_number || "—"}</td>
-                              <td style={td()}>
-                                {fmtQty(entry.required_quantity)}
-                              </td>
-                              <td style={td()}>
-                                {entry.required_date
-                                  ? fmtDate(entry.required_date)
-                                  : "—"}
-                              </td>
-                              <td style={td({ color: "#6b7280" })}>
-                                {entry.description || "—"}
-                              </td>
-                              <td style={td()}>
-                                {entry.delivered_location || "—"}
-                              </td>
-                              <td style={td()}>{entry.requested_by || "—"}</td>
-                              {isAdmin && (
-                                <td style={td({ textAlign: "center" })}>
-                                  <button
-                                    onClick={() => handleDelete(entry.id)}
-                                    style={{
-                                      background: "none",
-                                      border: "none",
-                                      cursor: "pointer",
-                                      color: "#d1d5db",
-                                      fontSize: "16px",
-                                    }}
-                                    onMouseEnter={(e) =>
-                                      (e.currentTarget.style.color = "#ef4444")
-                                    }
-                                    onMouseLeave={(e) =>
-                                      (e.currentTarget.style.color = "#d1d5db")
-                                    }
-                                  >
-                                    🗑️
-                                  </button>
-                                </td>
-                              )}
-                            </tr>
-                            {expandedEntryId === entry.id && (
-                              <tr>
-                                <td
-                                  colSpan={isAdmin ? 11 : 10}
-                                  style={{ padding: 0 }}
+                                )}
+                              </div>
+                            </td>
+                            <td style={td()}>{entry.specification || "—"}</td>
+                            <td style={td()}>{entry.part_number || "—"}</td>
+                            <td style={td()}>
+                              {isBOQ ? fmtQty(entry.available_quantity) : "—"}
+                            </td>
+                            <td style={td({ fontWeight: 600 })}>
+                              {fmtQty(entry.required_quantity)}
+                            </td>
+                            <td style={td()}>
+                              {entry.required_date
+                                ? fmtDate(entry.required_date)
+                                : "—"}
+                            </td>
+                            <td style={td({ whiteSpace: "nowrap" })}>
+                              {fmtDateTime(entry.created_at)}
+                            </td>
+                            <td style={td({ maxWidth: "320px" })}>
+                              {entry.description || "—"}
+                            </td>
+                            <td style={td()}>
+                              {entry.delivered_location || "—"}
+                            </td>
+                            <td style={td()}>{entry.requested_by || "—"}</td>
+                            {isAdmin && (
+                              <td style={td({ textAlign: "center" })}>
+                                <button
+                                  onClick={() => handleDelete(entry.id)}
+                                  style={{
+                                    background: "none",
+                                    border: "none",
+                                    cursor: "pointer",
+                                    color: "#d1d5db",
+                                    fontSize: "16px",
+                                  }}
+                                  onMouseEnter={(e) =>
+                                    (e.currentTarget.style.color = "#ef4444")
+                                  }
+                                  onMouseLeave={(e) =>
+                                    (e.currentTarget.style.color = "#d1d5db")
+                                  }
                                 >
-                                  <EntryFlowPanel
-                                    entry={entry}
-                                    userRole={user?.role || "user"}
-                                    onSaveStage={handleSaveStage}
-                                    onApprove={handleApprove}
-                                  />
-                                </td>
-                              </tr>
+                                  🗑️
+                                </button>
+                              </td>
                             )}
-                          </React.Fragment>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
+                          </tr>
+
+                          {expandedEntryId === entry.id && (
+                            <tr>
+                              <td colSpan={sheetColSpan} style={{ padding: 0 }}>
+                                <EntryFlowPanel
+                                  entry={entry}
+                                  userRole={user?.role || "user"}
+                                  onSaveStage={handleSaveStage}
+                                  onApprove={handleApprove}
+                                />
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
             </div>
-          </>
+          </div>
         )}
 
         {/* ══ BOQ MASTER TAB ══ */}
@@ -2674,30 +2390,33 @@ const CustomerPurchasingDashboard = () => {
                               {remaining <= 0 ? "0 (Depleted)" : remaining}
                             </span>
                           </td>
-                          {/* {isAdmin && (
+                          {isAdmin && (
                             <td style={td({ textAlign: "center" })}>
-                              <div
-                                style={{
-                                  display: "flex",
-                                  gap: "6px",
-                                  justifyContent: "center",
-                                }}
-                              >
-                                <button
-                                  onClick={() => startEditBOQMaster(item)}
+                              {/* Items can only be edited or deleted before the BOQ is completed */}
+                              {boqDone ? (
+                                "—"
+                              ) : (
+                                <div
                                   style={{
-                                    background: "#f3f4f6",
-                                    border: "1px solid #e5e7eb",
-                                    borderRadius: "4px",
-                                    padding: "4px 10px",
-                                    cursor: "pointer",
-                                    fontSize: "12px",
-                                    fontWeight: 600,
+                                    display: "flex",
+                                    gap: "6px",
+                                    justifyContent: "center",
                                   }}
                                 >
-                                  ✏️ Edit
-                                </button>
-                                {isAdmin && (
+                                  <button
+                                    onClick={() => startEditBOQMaster(item)}
+                                    style={{
+                                      background: "#f3f4f6",
+                                      border: "1px solid #e5e7eb",
+                                      borderRadius: "4px",
+                                      padding: "4px 10px",
+                                      cursor: "pointer",
+                                      fontSize: "12px",
+                                      fontWeight: 600,
+                                    }}
+                                  >
+                                    ✏️ Edit
+                                  </button>
                                   <button
                                     onClick={() =>
                                       handleBOQMasterDelete(
@@ -2718,14 +2437,9 @@ const CustomerPurchasingDashboard = () => {
                                   >
                                     🗑️
                                   </button>
-                                )}
-                              </div>
+                                </div>
+                              )}
                             </td>
-                          )} */}
-                          {isAdmin && (
-                            <th style={{ ...th, textAlign: "center" as const }}>
-                              Actions
-                            </th>
                           )}
                         </tr>
                       );
