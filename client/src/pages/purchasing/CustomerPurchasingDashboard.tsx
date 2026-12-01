@@ -2633,16 +2633,493 @@ const CustomerPurchasingDashboard = () => {
           </div>
         )}
 
-        {/* ══ ITEM SUMMARY TAB ══ */}
-        {activeTab === "Item" && (
-          <div>
-            <h3
-              style={{ margin: "0 0 12px", fontSize: "1rem", fontWeight: 700 }}
-            >
-              Item Summary
-            </h3>
-          </div>
-        )}
+        {/* ══ ITEM SUMMARY TAB (INLINE) ══ */}
+        {activeTab === "Item" &&
+          (() => {
+            const { boq, other } = buildItemSummary(boqItems, entries);
+            const boqSum = summarySectionTotals(boq);
+            const otherSum = summarySectionTotals(other);
+            const grandTotal = boqSum.price + otherSum.price;
+            const pendingTotal = boqSum.pending + otherSum.pending;
+
+            const multiKeys = [
+              ...boq
+                .filter((g) => g.rows.length > 1)
+                .map((g) => `boq:${g.key}`),
+              ...other
+                .filter((g) => g.rows.length > 1)
+                .map((g) => `other:${g.key}`),
+            ];
+
+            const toggleRow = (k: string) =>
+              setOpenSummaryRows((prev) => {
+                const next = new Set(prev);
+                if (next.has(k)) next.delete(k);
+                else next.add(k);
+                return next;
+              });
+
+            const renderPriceCell = (
+              price: number,
+              entriesCount: number,
+              pending: number,
+            ) => {
+              if (entriesCount === 0)
+                return <span style={{ color: "#9ca3af" }}>—</span>;
+              if (price === 0 && pending === entriesCount) {
+                return (
+                  <span style={{ color: "#9ca3af", fontStyle: "italic" }}>
+                    Pending invoice
+                  </span>
+                );
+              }
+              return (
+                <span>
+                  <strong>{fmtSummaryMoney(price)}</strong>
+                  {pending > 0 && (
+                    <div
+                      style={{
+                        fontSize: "11px",
+                        color: "#b45309",
+                        fontWeight: 400,
+                      }}
+                    >
+                      {pending} invoice{pending > 1 ? "s" : ""} pending
+                    </div>
+                  )}
+                </span>
+              );
+            };
+
+            const renderActualCell = (
+              actual: number,
+              boqQty: number | null,
+            ) => (
+              <span>
+                <strong>{fmtSummaryQty(actual)}</strong>
+                {boqQty !== null && actual > boqQty && (
+                  <div
+                    style={{
+                      fontSize: "11px",
+                      color: "#dc2626",
+                      fontWeight: 600,
+                    }}
+                  >
+                    +{fmtSummaryQty(actual - boqQty)} over BOQ
+                  </div>
+                )}
+              </span>
+            );
+
+            const renderSummaryCard = (
+              label: string,
+              value: string,
+              color = "#111827",
+              sub?: string,
+            ) => (
+              <div
+                style={{
+                  flex: "1 1 190px",
+                  background: "#fff",
+                  border: "1px solid #e5e7eb",
+                  borderRadius: "12px",
+                  padding: "14px 18px",
+                }}
+              >
+                <div
+                  style={{
+                    fontSize: "11px",
+                    fontWeight: 600,
+                    color: "#6b7280",
+                    textTransform: "uppercase",
+                    marginBottom: "6px",
+                  }}
+                >
+                  {label}
+                </div>
+                <div style={{ fontSize: "22px", fontWeight: 700, color }}>
+                  {value}
+                </div>
+                {sub && (
+                  <div
+                    style={{
+                      fontSize: "11px",
+                      color: "#6b7280",
+                      marginTop: "3px",
+                    }}
+                  >
+                    {sub}
+                  </div>
+                )}
+              </div>
+            );
+
+            const renderSummarySection = (
+              section: "boq" | "other",
+              groups: SummaryGroup[],
+              title: string,
+              color: string,
+              subtotal: number,
+            ) => (
+              <>
+                <tr>
+                  <td
+                    colSpan={8}
+                    style={td({
+                      background: section === "boq" ? "#f3f4f6" : "#fef2f2",
+                      color,
+                      fontWeight: 700,
+                      fontSize: "12px",
+                      textTransform: "uppercase",
+                      letterSpacing: "0.5px",
+                    })}
+                  >
+                    {title}
+                  </td>
+                </tr>
+                {groups.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={8}
+                      style={td({
+                        textAlign: "center",
+                        color: "#9ca3af",
+                        padding: "24px",
+                      })}
+                    >
+                      Nothing here yet.
+                    </td>
+                  </tr>
+                ) : (
+                  groups.map((g, idx) => {
+                    const t = summaryGroupTotals(g);
+                    const multi = g.rows.length > 1;
+                    const k = `${section}:${g.key}`;
+                    const isOpen = openSummaryRows.has(k);
+                    const single = g.rows[0];
+                    const partNos = Array.from(
+                      new Set(g.rows.map((r) => r.partNo).filter(Boolean)),
+                    );
+                    const descs = Array.from(
+                      new Set(g.rows.flatMap((r) => Array.from(r.descs))),
+                    );
+                    const descText = descs.join("; ");
+
+                    return (
+                      <React.Fragment key={k}>
+                        <tr
+                          style={{
+                            color,
+                            cursor: multi ? "pointer" : "default",
+                          }}
+                          onClick={multi ? () => toggleRow(k) : undefined}
+                          onMouseEnter={(e) =>
+                            (e.currentTarget.style.background = "#f9fafb")
+                          }
+                          onMouseLeave={(e) =>
+                            (e.currentTarget.style.background = "transparent")
+                          }
+                        >
+                          <td
+                            style={td({ textAlign: "center", width: "50px" })}
+                          >
+                            {idx + 1}
+                          </td>
+                          <td style={td({ fontWeight: 600 })}>
+                            {multi && (
+                              <span
+                                style={{
+                                  display: "inline-block",
+                                  marginRight: "8px",
+                                  transition: "transform 0.2s",
+                                  transform: isOpen ? "rotate(90deg)" : "none",
+                                  fontSize: "11px",
+                                }}
+                              >
+                                ▶
+                              </span>
+                            )}
+                            {g.name}
+                          </td>
+                          <td style={td()}>
+                            {multi
+                              ? `${g.rows.length} specifications`
+                              : single.spec || "—"}
+                          </td>
+                          <td style={td()}>
+                            {partNos.length === 1
+                              ? partNos[0]
+                              : partNos.length > 1
+                                ? "Multiple"
+                                : "—"}
+                          </td>
+                          <td
+                            style={td({
+                              maxWidth: "280px",
+                              overflowWrap: "anywhere",
+                            })}
+                            title={descText}
+                          >
+                            {descText
+                              ? descText.length > 90
+                                ? `${descText.slice(0, 90)}…`
+                                : descText
+                              : "—"}
+                          </td>
+                          <td style={td({ textAlign: "right" })}>
+                            {t.boqQty === null ? "—" : fmtSummaryQty(t.boqQty)}
+                          </td>
+                          <td style={td({ textAlign: "right" })}>
+                            {renderActualCell(t.actualQty, t.boqQty)}
+                          </td>
+                          <td style={td({ textAlign: "right" })}>
+                            {renderPriceCell(t.price, t.entries, t.pending)}
+                          </td>
+                        </tr>
+
+                        {multi &&
+                          isOpen &&
+                          g.rows.map((r) => (
+                            <tr
+                              key={r.key}
+                              style={{ color, background: "#fafafa" }}
+                            >
+                              <td style={td()}></td>
+                              <td
+                                style={td({
+                                  paddingLeft: "40px",
+                                  color: "#6b7280",
+                                })}
+                              >
+                                ↳ {g.name}
+                              </td>
+                              <td style={td()}>{r.spec || "—"}</td>
+                              <td style={td()}>{r.partNo || "—"}</td>
+                              <td
+                                style={td({
+                                  maxWidth: "280px",
+                                  overflowWrap: "anywhere",
+                                })}
+                              >
+                                {Array.from(r.descs).join("; ") || "—"}
+                              </td>
+                              <td style={td({ textAlign: "right" })}>
+                                {r.boqQty === null
+                                  ? "—"
+                                  : fmtSummaryQty(r.boqQty)}
+                              </td>
+                              <td style={td({ textAlign: "right" })}>
+                                {renderActualCell(r.actualQty, r.boqQty)}
+                              </td>
+                              <td style={td({ textAlign: "right" })}>
+                                {renderPriceCell(r.price, r.entries, r.pending)}
+                              </td>
+                            </tr>
+                          ))}
+                      </React.Fragment>
+                    );
+                  })
+                )}
+                <tr>
+                  <td
+                    colSpan={7}
+                    style={td({
+                      textAlign: "right",
+                      fontWeight: 700,
+                      color,
+                      background: "#f9fafb",
+                    })}
+                  >
+                    {section === "boq"
+                      ? "Total amount (items in BOQ)"
+                      : "Total amount (items not in BOQ)"}
+                  </td>
+                  <td
+                    style={td({
+                      textAlign: "right",
+                      fontWeight: 700,
+                      color,
+                      background: "#f9fafb",
+                    })}
+                  >
+                    {fmtSummaryMoney(subtotal)}
+                  </td>
+                </tr>
+              </>
+            );
+
+            if (boqItems.length === 0 && entries.length === 0) {
+              return (
+                <div
+                  style={{
+                    padding: "40px",
+                    textAlign: "center",
+                    color: "#9ca3af",
+                    background: "#fff",
+                    border: "1px solid #e5e7eb",
+                    borderRadius: "12px",
+                  }}
+                >
+                  Nothing to summarise yet. Add BOQ items and purchasing entries
+                  first.
+                </div>
+              );
+            }
+
+            return (
+              <div>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    marginBottom: "12px",
+                  }}
+                >
+                  <div>
+                    <h3
+                      style={{ margin: 0, fontSize: "1rem", fontWeight: 700 }}
+                    >
+                      Item Summary
+                    </h3>
+                    <p
+                      style={{
+                        margin: "2px 0 0",
+                        fontSize: "12px",
+                        color: "#6b7280",
+                      }}
+                    >
+                      Updates automatically from the BOQ list and the invoices
+                      entered.
+                    </p>
+                  </div>
+                  {multiKeys.length > 0 && (
+                    <button
+                      className="btn-back"
+                      onClick={() =>
+                        setOpenSummaryRows(
+                          openSummaryRows.size >= multiKeys.length
+                            ? new Set()
+                            : new Set(multiKeys),
+                        )
+                      }
+                    >
+                      {openSummaryRows.size >= multiKeys.length
+                        ? "Collapse all"
+                        : "Expand all"}
+                    </button>
+                  )}
+                </div>
+
+                <div
+                  style={{
+                    display: "flex",
+                    gap: "12px",
+                    flexWrap: "wrap",
+                    marginBottom: "16px",
+                  }}
+                >
+                  {renderSummaryCard(
+                    "Total BOQ amount",
+                    fmtSummaryMoney(boqSum.price),
+                    BOQ_TEXT_COLOR,
+                  )}
+                  {renderSummaryCard(
+                    "Not in BOQ",
+                    fmtSummaryMoney(otherSum.price),
+                    NON_BOQ_TEXT_COLOR,
+                  )}
+                  {renderSummaryCard(
+                    "Grand total",
+                    fmtSummaryMoney(grandTotal),
+                    "#0891b2",
+                  )}
+                  {renderSummaryCard(
+                    "Invoices pending",
+                    String(pendingTotal),
+                    pendingTotal > 0 ? "#b45309" : "#16a34a",
+                    boqSum.over > 0
+                      ? `${boqSum.over} BOQ item${boqSum.over > 1 ? "s" : ""} over quantity`
+                      : undefined,
+                  )}
+                </div>
+
+                <div
+                  style={{
+                    background: "#fff",
+                    borderRadius: "12px",
+                    border: "1px solid #e5e7eb",
+                    overflow: "auto",
+                  }}
+                >
+                  <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                    <thead>
+                      <tr>
+                        <th
+                          style={{ ...th, width: "50px", textAlign: "center" }}
+                        >
+                          No
+                        </th>
+                        <th style={th}>Item</th>
+                        <th style={th}>Specification</th>
+                        <th style={th}>Part No</th>
+                        <th style={th}>Description</th>
+                        <th style={{ ...th, textAlign: "right" }}>BOQ Qty</th>
+                        <th style={{ ...th, textAlign: "right" }}>
+                          Actual Qty
+                        </th>
+                        <th style={{ ...th, textAlign: "right" }}>
+                          Price (Invoice Amount)
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {renderSummarySection(
+                        "boq",
+                        boq,
+                        "Items in BOQ",
+                        BOQ_TEXT_COLOR,
+                        boqSum.price,
+                      )}
+                      {other.length > 0 &&
+                        renderSummarySection(
+                          "other",
+                          other,
+                          "Items not in BOQ",
+                          NON_BOQ_TEXT_COLOR,
+                          otherSum.price,
+                        )}
+                      <tr>
+                        <td
+                          colSpan={7}
+                          style={td({
+                            textAlign: "right",
+                            fontWeight: 800,
+                            fontSize: "14px",
+                            background: "#ecfeff",
+                            borderBottom: "none",
+                          })}
+                        >
+                          GRAND TOTAL
+                        </td>
+                        <td
+                          style={td({
+                            textAlign: "right",
+                            fontWeight: 800,
+                            fontSize: "14px",
+                            background: "#ecfeff",
+                            borderBottom: "none",
+                          })}
+                        >
+                          {fmtSummaryMoney(grandTotal)}
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()}
       </div>
     </div>
   );
