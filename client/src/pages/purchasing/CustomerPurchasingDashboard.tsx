@@ -87,7 +87,7 @@ const fmtDT = (dt: string) => {
 
 const STEPS = [
   { label: "Request", icon: "📋", color: "#dc2626", bg: "#fee2e2" },
-  { label: "Approval", icon: "✓", color: "#16a34a", bg: "#dcfce7" },
+  { label: "Approved", icon: "✓", color: "#16a34a", bg: "#dcfce7" },
   { label: "Order", icon: "📝", color: "#ca8a04", bg: "#fef9c3" },
   { label: "PO", icon: "🧾", color: "#2563eb", bg: "#dbeafe" },
   { label: "Invoice", icon: "🗂️", color: "#111827", bg: "#e5e7eb" },

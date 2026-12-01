@@ -426,7 +426,6 @@ router.post(
     const { customerId } = req.params;
 
     const {
-      entry_type,
       boq_item_id,
       product,
       specification,
@@ -474,7 +473,12 @@ router.post(
       let fulfilledQuantity = parseFloat(required_quantity) || 0;
       let boqPartNumber: string | null = null;
 
-      if (entry_type === "boq" && boq_item_id) {
+      // The server decides the type: an entry linked to a BOQ item of this
+      // project is a BOQ entry. Anything else automatically goes to
+      // "not in BOQ".
+      let entryType: "boq" | "non_boq" = "non_boq";
+
+      if (boq_item_id) {
         const boqResult = await pool.query(
           `SELECT b.available_quantity, b.part_number,
                 COALESCE(
@@ -501,23 +505,30 @@ ELSE COALESCE(
           [boq_item_id, projectId],
         );
 
-        if (boqResult.rows.length > 0) {
-          const {
-            available_quantity: boq_avail,
-            total_requested,
-            part_number: boqPn,
-          } = boqResult.rows[0];
-
-          boqPartNumber = boqPn;
-
-          const remaining =
-            parseFloat(boq_avail) - parseFloat(total_requested || "0");
-          const actualAvailable = Math.max(remaining, 0);
-          available_quantity = actualAvailable;
-          const req_qty = Math.max(parseFloat(required_quantity) || 0, 0);
-          shortage_quantity = Math.max(req_qty - actualAvailable, 0);
-          fulfilledQuantity = Math.min(req_qty, actualAvailable);
+        if (boqResult.rows.length === 0) {
+          res.status(400).json({
+            success: false,
+            error: "BOQ item not found in this project",
+          });
+          return;
         }
+
+        entryType = "boq";
+        const {
+          available_quantity: boq_avail,
+          total_requested,
+          part_number: boqPn,
+        } = boqResult.rows[0];
+
+        boqPartNumber = boqPn;
+
+        const remaining =
+          parseFloat(boq_avail) - parseFloat(total_requested || "0");
+        const actualAvailable = Math.max(remaining, 0);
+        available_quantity = actualAvailable;
+        const req_qty = Math.max(parseFloat(required_quantity) || 0, 0);
+        shortage_quantity = Math.max(req_qty - actualAvailable, 0);
+        fulfilledQuantity = Math.min(req_qty, actualAvailable);
       }
 
       const result = await pool.query(
@@ -526,7 +537,7 @@ ELSE COALESCE(
    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
         [
           customerId,
-          entry_type || "boq",
+          entryType,
           boq_item_id || null,
           product.trim(),
           specification || null,
@@ -544,7 +555,7 @@ ELSE COALESCE(
       // Uncovered quantity is genuinely a "not in BOQ" purchase — it has to
       // be sourced outside stock, so it becomes its own row in that table
       // instead of a synthetic sub-row under the BOQ entry.
-      if (entry_type === "boq" && shortage_quantity > 0) {
+      if (entryType === "boq" && shortage_quantity > 0) {
         await pool.query(
           `INSERT INTO customer_purchasing_entries
       (customer_id, entry_type, boq_item_id, product, specification, part_number, required_quantity, required_date, description, requested_by, project_id)
@@ -622,16 +633,39 @@ router.put(
       } else if (action === "po") {
         result = await pool.query(
           `UPDATE customer_purchasing_entries
-           SET po_no = $1, po_saved_at = NOW(), po_saved_by = $2
-           WHERE id = $3 RETURNING *`,
-          [req.body.po_no || null, username, entryId],
+           SET po_no = $1, po_notes = $2, po_saved_at = NOW(), po_saved_by = $3
+           WHERE id = $4 RETURNING *`,
+          [
+            req.body.po_no || null,
+            String(req.body.po_notes ?? "").trim() || null,
+            username,
+            entryId,
+          ],
         );
       } else if (action === "invoice") {
+        // Invoice amount is optional, but if given it must be a valid number >= 0.
+        const rawAmount = req.body.invoice_amount;
+        let invoiceAmount: number | null = null;
+        if (
+          rawAmount !== undefined &&
+          rawAmount !== null &&
+          String(rawAmount).trim() !== ""
+        ) {
+          invoiceAmount = Number(rawAmount);
+          if (!Number.isFinite(invoiceAmount) || invoiceAmount < 0) {
+            res.status(400).json({
+              success: false,
+              error: "Invoice amount must be a number of 0 or more",
+            });
+            return;
+          }
+        }
         result = await pool.query(
           `UPDATE customer_purchasing_entries
-           SET invoice_no = $1, invoice_saved_at = NOW(), invoice_saved_by = $2
-           WHERE id = $3 RETURNING *`,
-          [req.body.invoice_no || null, username, entryId],
+           SET invoice_no = $1, invoice_amount = $2,
+               invoice_saved_at = NOW(), invoice_saved_by = $3
+           WHERE id = $4 RETURNING *`,
+          [req.body.invoice_no || null, invoiceAmount, username, entryId],
         );
       } else if (action === "driver") {
         // Delivered 1: receiving goods in stores. Only stores/office/admin roles may save.
